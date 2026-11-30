@@ -39,7 +39,11 @@
 #      session fed a flat RAW file must FAIL); the camera console flow
 #      (run_vp.sh interactive PORT --camera + fx1_console.sh: two direct-path
 #      frames = golden; without --camera no camera; --camera-raw reaches the
-#      VP; bad arguments refused), and the Ethernet example on every line
+#      VP; bad arguments refused); the bandwidth benchmark (step 5c3:
+#      run_vp.sh camera-bw raw12 batch = VERDICT PASS, the same image with
+#      --bw-marker only gives the same firmware run, the reporter and checker
+#      selftests on its report, the report replayed as RAW10 must FAIL), and
+#      the Ethernet example on every line
 #      peer and the scripted Ethernet CLI session pass; `make npu-jobs` (host
 #      compiler) gives the shipped NPU fixtures byte for byte, and one of them
 #      runs from the generated directory; a second run keeps a user note and a
@@ -572,6 +576,60 @@ run "${test}/run_vp.sh" interactive --cam > "${tmp}/cam_ia_bad2.log" 2>&1; rc2=$
     && pass "interactive: a missing --camera-raw file and an unknown argument are refused (exit 2)" \
     || bad "interactive argument refusal (exit ${rc1} / ${rc2})"
 rm -f "${pkg}/sw/bootloader/build/${version}/camera-cli.log" "${pkg}/sw/bootloader/build/${version}/camera-direct-cli.log"
+
+step "5c3. bandwidth benchmark (plan CSI_ISP_BW4): RAW12 batch through run_vp.sh camera-bw, on / off, the selftests on its report; a wrong format must FAIL"
+# The short case of the benchmark (batch of 4, ~5 min host: detailed D-PHY).
+# The launcher's verdict is the reporter's (firmware verdict, window and set
+# gates, format / geometry against the log, NV12 = golden). The two selftests
+# then prove, on this very report, that the reporter and the checker FAIL on
+# modified copies. The same report replayed as RAW10 must FAIL.
+if run make -s -C "${pkg}/sw/bootloader/sources/${version}" TOOLDIR="${tooldir}" camera-bw > "${tmp}/make_camera_bw.log" 2>&1; then
+    bwd="${tmp}/camera_bw" bwoff="${tmp}/camera_bw_off"
+    # On / off: the same image with the window marker only (--bw-marker, no
+    # observer), at the same time as the measured run; the firmware must see
+    # the same run (UART log and verdict line).
+    mkdir -p "${bwoff}"
+    run "${pkg}/vp/bin/${version}/fx1_soc" --fw "${pkg}/sw/bootloader/build/${version}/camera_bw/camera_bw_raw12_batch.elf" \
+        --camera --timeout-ms 2000 --bw-marker --uart-log "${bwoff}/uart.log" > "${bwoff}/console.log" 2>&1 &
+    bw_off_pid=$!
+    run "${test}/run_vp.sh" camera-bw raw12 batch --out "${bwd}" > "${tmp}/camera_bw.log" 2>&1; rc=$?
+    wait "${bw_off_pid}"; rc_off=$?
+    r="${bwd}/raw12_batch"
+    [[ ${rc} -eq 0 ]] && grep -q "^CAMERA BW PASS" "${tmp}/camera_bw.log" \
+        && grep -q "^VERDICT: PASS (nominal benchmark)" "${tmp}/camera_bw.log" \
+        && grep -q -E "^\| 4 +\| +4 \| +4 \| +0 \| +0 \| +0 \|$" "${tmp}/camera_bw.log" \
+        && grep -q -E "^\| Sensor -> CSI RX \| +RAW12 packed \| +3072 \| +3072 \| +yes \|$" "${tmp}/camera_bw.log" \
+        && grep -q "NV12 = golden (4 frames)" "${tmp}/camera_bw.log" \
+        && pass "run_vp.sh camera-bw raw12 batch: VERDICT PASS, 4/4 good, 3072 B/frame RAW12, NV12 = golden" \
+        || { cat "${tmp}/camera_bw.log"; tail -n 20 "${r}/console.log" 2>/dev/null; bad "run_vp.sh camera-bw raw12 batch (exit ${rc})"; }
+    run python3 "${test}/check_bw_report.py" same-run "${r}/uart.log" "${bwoff}/uart.log" "${r}/console.log" \
+        "${bwoff}/console.log" > "${tmp}/camera_bw_same_run.log" 2>&1 \
+        && [[ ${rc_off} -eq 0 ]] && grep -q "same-run PASS" "${tmp}/camera_bw_same_run.log" \
+        && pass "on / off: --bw-marker alone gives the same UART log and verdict line ($(grep -o 'PASS at [0-9]* ps' "${bwoff}/console.log" | head -n 1))" \
+        || { cat "${tmp}/camera_bw_same_run.log"; tail -n 20 "${bwoff}/console.log"; bad "on / off run differs or failed (exit ${rc_off})"; }
+    golden="${pkg}/sw/bootloader/sources/${version}/camera_isp/camera_isp_golden.h"
+    run python3 "${test}/bw_report.py" selftest "${r}/bw.jsonl" --dump-dir "${r}/nv12" --golden "${golden}" \
+        --uart-log "${r}/uart.log" --workload bits=12 --workload lanes=4 --workload llp=2000 --workload fll=3333 \
+        --workload w=64 --workload h=32 > "${tmp}/bw_report_selftest.log" 2>&1 \
+        && grep -q "^bw_report: selftest PASS" "${tmp}/bw_report_selftest.log" \
+        && pass "bw_report.py selftest on that report: $(grep -c 'FAIL as required' "${tmp}/bw_report_selftest.log") modified copies FAIL, clean PASS" \
+        || { cat "${tmp}/bw_report_selftest.log"; bad "bw_report.py selftest"; }
+    run python3 "${test}/check_bw_report.py" selftest "${r}/bw.jsonl" --direct-only --min-good 4 --dump-dir "${r}/nv12" \
+        --golden "${golden}" --uart-log "${r}/uart.log" > "${tmp}/check_bw_selftest.log" 2>&1 \
+        && grep -q "^check_bw_report: selftest PASS" "${tmp}/check_bw_selftest.log" \
+        && pass "check_bw_report.py selftest on that report: $(grep -c 'FAIL as required' "${tmp}/check_bw_selftest.log") modified copies FAIL, clean PASS" \
+        || { cat "${tmp}/check_bw_selftest.log"; bad "check_bw_report.py selftest"; }
+    mkdir -p "${tmp}/camera_bw_neg" && cp -a "${r}" "${tmp}/camera_bw_neg/raw10_batch"
+    run "${test}/run_vp.sh" camera-bw --report "${tmp}/camera_bw_neg" raw10 batch > "${tmp}/camera_bw_neg.log" 2>&1; rc=$?
+    [[ ${rc} -ne 0 ]] && grep -q "^CAMERA BW FAIL" "${tmp}/camera_bw_neg.log" \
+        && grep -q "FAIL workload bits=10 but the log shows 12" "${tmp}/camera_bw_neg.log" \
+        && pass "the RAW12 report replayed as RAW10: FAIL as required (exit ${rc})" \
+        || { cat "${tmp}/camera_bw_neg.log"; bad "a RAW12 report replayed as RAW10 was not refused (exit ${rc})"; }
+    rm -rf "${pkg}/sw/bootloader/build/${version}/camera_bw"
+else
+    cat "${tmp}/make_camera_bw.log"
+    bad "make camera-bw with the shipped Makefile failed"
+fi
 
 step "5d. Ethernet example, built from the shipped sources, on every line peer; scripted eth CLI session"
 if run make -s -C "${pkg}/sw/bootloader/sources/${version}" TOOLDIR="${tooldir}" eth > "${tmp}/make_eth.log" 2>&1; then
