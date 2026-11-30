@@ -625,6 +625,10 @@ if run make -s -C "${pkg}/sw/bootloader/sources/${version}" TOOLDIR="${tooldir}"
         && grep -q "FAIL workload bits=10 but the log shows 12" "${tmp}/camera_bw_neg.log" \
         && pass "the RAW12 report replayed as RAW10: FAIL as required (exit ${rc})" \
         || { cat "${tmp}/camera_bw_neg.log"; bad "a RAW12 report replayed as RAW10 was not refused (exit ${rc})"; }
+    # The test directory is tracked in the SDK repository: the reporter must
+    # not leave a Python byte-code cache in it.
+    [[ ! -e "${test}/__pycache__" ]] && pass "camera-bw left no __pycache__ in the shipped test directory" \
+        || { ls -la "${test}/__pycache__"; bad "camera-bw left ${test}/__pycache__ (tracked SDK directory)"; }
     rm -rf "${pkg}/sw/bootloader/build/${version}/camera_bw"
 else
     cat "${tmp}/make_camera_bw.log"

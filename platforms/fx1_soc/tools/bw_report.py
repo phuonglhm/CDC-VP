@@ -40,6 +40,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The package ships this script in sw/bootloader/test/<ver>, a tracked
+# directory of the SDK repository: leave no __pycache__ there.
+sys.dont_write_bytecode = True
 import check_bw_report  # noqa: E402  (same directory)
 
 MASTERS = ("MIPI_DMA", "ISP_IDMA", "ISP_ODMA")
