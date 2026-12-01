@@ -15,6 +15,14 @@ Companion documents:
 
 ## 1. Sources and precedence
 
+**IP 1.2.0 (since 2026-11-30):** ranks 2 and 3 below are superseded.
+- Ranks 2 and 3 are replaced by `FTEL_IP_MIPI_CSI2_RX_CONTROLLER_CSR_V1_4.xlsx` (56 registers, 211 fields) and `FTEL_IP_MIPI_CSI-2_CONTROLLER_MAS_v1.4.docx`.
+- Where these two differ, the workbook governs (MAS14 B1556).
+- The decisions of the migration are in `CSI2_V14_DECISIONS_20261130`.
+- The decisions below that they replace are marked "Superseded".
+
+The table is kept as the M0 baseline.
+
 | Rank | Source | Revision / identity | Used for |
 |---|---|---|---|
 | 1 | `FTEL_HCMUT_CSI2_Requirement_V4_0.md` | V4.0, 2026-09-17 | Integration requirements (RAW16 alignment, camera mode, ownership) |

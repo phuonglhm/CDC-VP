@@ -201,7 +201,7 @@ def main():
             "open_items": ["RAW12 zero-copy writes the ISP's IDMA_BUF_ADDR outside the ISP driver: "
                            "to be confirmed by the ISP owner",
                            "CSI-2 RX IP 1.2.0: VP readings of the CSR14/MAS14 ambiguities pending owner approval "
-                           "(decision record CSI2_V14_DECISIONS, owner queries OQ1-OQ14)",
+                           "(decision record CSI2_V14_DECISIONS, owner queries OQ1-OQ15)",
                            "drivers/camera/fx1_i2c.c completion check after preemption: reviewed and regression-"
                            "tested, sign-off by the CSI-2 owner pending"],
         },

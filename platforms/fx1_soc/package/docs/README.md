@@ -36,6 +36,29 @@ What is not modelled in V3.0:
 - PMU, CMU and clock/reset control;
 - caches and an MMU.
 
+## Camera update in this V3.0 delivery: CSI-2 RX IP 1.2.0
+
+The CSI-2 RX controller of the camera path (`--camera`) is now IP 1.2.0
+(CSR v1.4 workbook and MAS v1.4). It replaces IP 1.1.0 of the earlier V3.0
+delivery in place.
+
+- **Rebuild camera firmware.** The driver (`drivers/csi2`) and its register
+  header changed, and the driver accepts only `IP_VERSION` 0x0001_0200.
+  Firmware built against the earlier V3.0 camera driver does not run on this
+  `fx1_soc`. Firmware that does not use the camera is not affected.
+- **Changed for firmware:** DMA buffer layout with metadata records,
+  completion through buffer ownership, stream format and
+  `stream_follow_dma_drop`, reset waits, the IRQ 11 source, and a new
+  bring-up step after sensor stream-on (`fx1_csi2_wait_stream_ready`). The
+  camera manager and the CLI already do all of this. Details:
+  [camera/README.md](camera/README.md), section "CSI-2 RX IP 1.2.0: what
+  changed for firmware".
+- **VP limits** are listed in the build manifest
+  (`BUILD_MANIFEST.json`, `camera.csi2_ip` and `camera.open_items`):
+  - an integration deviation for `PHY_STATUS.cl_ulps`;
+  - `DMA_ATTR.max_outstanding` = 1 on FX1;
+  - VP readings of the specification that the IP owner has not yet confirmed.
+
 ## What changed in this V3.0 delivery: DDR3 controller
 
 DDR is now a model of the FTEL DDR3 controller (DDR3-1600, 2 ranks, ECC), no

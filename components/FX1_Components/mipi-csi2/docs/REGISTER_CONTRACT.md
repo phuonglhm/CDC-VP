@@ -1,7 +1,8 @@
 # CSI-2 RX VP — register contract (CSR14 workbook, IP 1.2.0)
 
-Status: **migration to CSR14 + MAS14 in progress** (plan
-`CSI2_V14_CSR_MAS_MIGRATION_PLAN_20261130`, milestones V0–V9). The field table
+Status: **migration to CSR14 + MAS14 done** (plan
+`CSI2_V14_CSR_MAS_MIGRATION_PLAN_20261130`). V0–V8 were reviewed and closed on
+2026-12-01; V9 is the release. The field table
 in §4 is generated from `FTEL_IP_MIPI_CSI2_RX_CONTROLLER_CSR_V1_4.xlsx`
 (SHA-256 `3b219facf866e028e029c32eed101d8fd5c2dc52e24ba8fb123a9702777ae506`)
 by `tools/csr_workbook.py --markdown`; do not edit it by hand, regenerate it.
@@ -9,7 +10,7 @@ The CSR test oracle comes from the independent parser `tools/csr_oracle.py`
 (`tests/data/csr_v14_oracle.json`, `tests/data/csr_v14_table.inc`; CTest
 `fx1_csi2_csr_oracle_check`). Behaviour beyond the workbook text follows
 [spec_decisions.md](spec_decisions.md) (IDs D.., C.., M.., P..) and the
-migration decisions (P1, Q1–Q5, D01–D56, T1–T9 of
+migration decisions (P1, Q1–Q5, D01–D77, T1–T9 of
 `CSI2_V14_DECISIONS_20261130`). Precedence (MAS14 B1556): where a field
 description of the workbook and MAS14 differ, the workbook governs.
 
@@ -30,12 +31,19 @@ for any long packet outside a frame (D06).
 **Done in V3** (DMA, MAS14 Block 13): buffer layout 2 × (R + M) with bits 2:0
 ignored; Frame Binder, Pixel Writer, Metadata Writer (record split at the burst
 / 4 KiB limits, Q5), Buffer FSM of Table 6-75/6-76, AXI Engine with
-MAX_OUTSTANDING = 8 and IDs {stream, buffer}, first-fault latch, sticky
-dma_overflow; driver `fx1_csi2_dma_cfg.meta_area_size` and layout helpers.
+MAX_OUTSTANDING (component default 8; the fx1_soc instance uses 1, D62) and
+IDs {stream, buffer}, first-fault latch, sticky dma_overflow; driver
+`fx1_csi2_dma_cfg.meta_area_size` and layout helpers.
 
-**Still the IP 1.1.0 behaviour until the milestone named** (rows of §2/§3 that
-describe it are kept and marked "legacy"): TID map, follow-drop, multi-exposure abort, dual-VC TPG (V4), reset tail,
-IRQ clear ack, public/private reset split, IRQ11 source, ULPS (V5).
+**Done in V4–V8**:
+- V4: TID map, follow-drop, multi-exposure abort, dual-VC TPG.
+- V5: reset tail, IRQ clear ack, public/private reset split, IRQ 11 source,
+  ULPS (`cl_ulps` is an integration deviation, D74).
+- V6–V7: driver, firmware and observer.
+- V8: traceability, mutation controls, full CI and package gate; the review
+  round of 2026-12-01 added D73–D77.
+
+No IP 1.1.0 behaviour is left in this contract.
 
 ## 1. Global rules
 
