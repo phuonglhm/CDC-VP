@@ -134,20 +134,24 @@ bool FormatBridge::clock(const FbConfig& cfg, const PxBeat* take, bool stream_po
         err_hold_ = err;
     }
 
+    // fb_overflow = (stream_wr && stream_fifo_full) || (dma_wr && dma_fifo_full)
+    // (B0849): full is the state at the start of the cycle, so a write into a
+    // full FIFO is lost even when its head is popped on the same edge.
+    const bool s_full = sfifo_.size() >= sdepth_, d_full = dfifo_.size() >= ddepth_;
     if (stream_pop && !sfifo_.empty()) sfifo_.pop_front();
     if (dma_pop && !dfifo_.empty()) dfifo_.pop_front();
     bool overflow = false;
-    auto write = [&](std::deque<OutBeat>& f, unsigned depth, const OutBeat& b) {
-        if (f.size() >= depth) overflow = true;  // beat lost
+    auto write = [&](std::deque<OutBeat>& f, bool full, const OutBeat& b) {
+        if (full) overflow = true;  // beat lost
         else f.push_back(b);
     };
     // Format Mux on the whole bundle; the stream path carries no sol.
     if (cfg.axis_enable && (cfg.stream_raw16 ? r16_valid : rep_valid)) {
         OutBeat b = cfg.stream_raw16 ? r16_beat : rep_beat;
         b.sol = false;
-        write(sfifo_, sdepth_, b);
+        write(sfifo_, s_full, b);
     }
-    if (cfg.dma_enable && (cfg.dma_raw16 ? r16_valid : rep_valid)) write(dfifo_, ddepth_, cfg.dma_raw16 ? r16_beat : rep_beat);
+    if (cfg.dma_enable && (cfg.dma_raw16 ? r16_valid : rep_valid)) write(dfifo_, d_full, cfg.dma_raw16 ? r16_beat : rep_beat);
     return overflow;
 }
 
@@ -159,31 +163,42 @@ void AxisMaster::reset() {
     line_open_ = false;
     line_tid_ = abort_mask_ = 0;
     pass_ = {true, true};
+    skip_arm_ = {false, false};
     abort_done_ = false;
     last_seq_ = 0;
     last_tag_ = 0;
 }
 
 bool AxisMaster::clock(bool tready, bool fbs_valid, const OutBeat& fbs, bool abort_req, uint8_t abort_mask,
-                       bool axis_enable) {
+                       bool axis_enable, bool skip_req, uint8_t skip_mask, bool vc_exposure_map) {
     abort_done_ = false;
     const bool sink = st_ != State::Passthrough;
     const bool ready = fbs_ready();
     const bool s_out = out_valid_, s_skid = skid_valid_;
-    // Linear profile (C29): TID = channel of the beat, vc_exposure_map not applied.
-    const uint8_t tid = fbs.vc & 3;
-    // Frame Gate: a pass bit changes only on a beat carrying sof.
+    // axis_in_tid (Table 668): the exposure index after the vc_exposure_map swap.
+    const uint8_t tid = map_tid(fbs.vc, vc_exposure_map);
+    // Frame Gate (B1288): a pass bit changes only on a beat carrying sof. The
+    // Short exposure passes only behind a passing Long one. D20: the gate is
+    // also closed while axis_enable = 0 and reopens at the next Long Frame
+    // Start, so enabling the stream inside a frame delivers no headless frame.
+    const bool sof0 = fbs_valid && fbs.sof && tid == 0, sof1 = fbs_valid && fbs.sof && tid == 1;
     std::array<bool, 2> pass_next = pass_;
-    if (fbs_valid && fbs.sof) {
-        if (tid == 0) pass_next[0] = !sink;
-        else if (tid == 1) pass_next[1] = !sink && pass_[0];
-    }
-    const bool gate_pass = tid < 2 ? pass_next[tid] : true;
+    if (sof0) pass_next[0] = !sink && !skip_arm_[0] && axis_enable;
+    if (sof1) pass_next[1] = !sink && !skip_arm_[1] && pass_[0] && axis_enable;
+    const bool gate_pass = tid < 2 ? pass_next[tid] : false;  // TID 2/3: no exposure (VC 2/3 unsupported)
     const bool taken = fbs_valid && ready;
     const bool in_valid = fbs_valid && axis_enable && gate_pass;
     const bool abort_start = st_ == State::Passthrough && abort_req;
-    if (abort_start) pass_ = {false, false};
+    if (abort_start || !axis_enable) pass_ = {false, false};
     else if (taken) pass_ = pass_next;
+    // skip_arm[k] <= 1 on asm_skip_req && mask[k]; 0 when a beat with sof_k is
+    // taken. A request in the cycle of that beat arms the next frame (set wins).
+    if (taken && sof0) skip_arm_[0] = false;
+    if (taken && sof1) skip_arm_[1] = false;
+    if (skip_req) {
+        if (skip_mask & 1u) skip_arm_[0] = true;
+        if (skip_mask & 2u) skip_arm_[1] = true;
+    }
 
     const bool hs = s_out && tready;
     const bool abort_hs = st_ == State::Inject && tready;

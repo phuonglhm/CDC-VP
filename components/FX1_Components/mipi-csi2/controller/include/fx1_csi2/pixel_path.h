@@ -62,14 +62,16 @@ struct TpgConfig {
     bool horizontal = false;  // TPG_CONTROL.pattern: 0 vertical, 1 horizontal bars
     bool raw10 = false;       // TPG_CONTROL.tpg_pixel_format: 1 = RAW10
     uint16_t width = 0, height = 0, hblank = 0, vblank = 0;
-    uint8_t cfa = 0;          // no CSR field in workbook v1.4 (D11): RGGB
+    uint8_t cfa = 0;          // TPG_CONTROL.tpg_cfa_order: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR
+    bool dual_vc = false;     // TPG_CONTROL.tpg_dual_vc_en: VC0 / VC1 line interleave (appended last)
 };
 
 class TestPatternGenerator {
 public:
     enum class State : uint8_t { Idle, Calc, Running, Stopping };
     struct Events {
-        bool fs = false, fe = false, eof = false;  // tpg_fs / tpg_fe / tpg_eof (VC0 only, C28)
+        bool fs = false, fe = false, eof = false;  // tpg_fs / tpg_fe / tpg_eof (B0592)
+        uint8_t fvc = 0;                           // tpg_fvc: channel of fs / fe
     };
     void reset();
     // Combinational outputs of the current state.
@@ -86,8 +88,9 @@ private:
     State st_ = State::Idle;
     // shadows (latched in CALC_THRESHOLDS)
     uint16_t w_ = 0, h_ = 0, hblank_ = 0, vblank_ = 0;
-    bool horizontal_ = false, raw10_ = false;
+    bool horizontal_ = false, raw10_ = false, dual_ = false;
     uint8_t cfa_ = 0;
+    bool vc_toggle_ = false;  // dual-VC: the line being generated is the VC1 line of its row
     std::array<uint32_t, 7> thr_{};
     // datapath
     uint16_t x_ = 0, y_ = 0;

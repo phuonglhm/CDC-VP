@@ -18,28 +18,39 @@
  * released unread.
  *
  * RAW dump (CAM_CASE 10..13): the CSI RAW DMA also writes every capture
- * (RAW16, stride 2W) to two sides at CAM_ISP_SIDE(0/1), baseline coupling
- * (contract §11): a DMA refusal / rewind gives capture_end DROPPED (the
- * stream still delivers the whole frame: CSI_DROPPED with H lines, never
- * published, D2a mutation D06); a release with error (policy 1) gives
- * capture_end OK (published, P33). The dump of a capture is found by its
+ * (RAW16, stride 2W) to two sides at CAM_ISP_SIDE(0/1) (contract §11, IP
+ * 1.2.0, migration D61 as revised after the V8 review, F4): the capture
+ * outcome follows the stream only. A DMA refusal (no free side: dma_drop,
+ * IRQ 14 / FRAME_DROP_COUNT) with stream_follow_dma_drop 0 leaves the stream
+ * whole (MAS14 B1065): capture_end OK, published, no dump; with
+ * stream_follow_dma_drop 1 the Control FSM skips the frame whole (B1064): no
+ * beat reaches the ISP, no context entry, counted as dropped without stream.
+ * A DMA fault after the claim (AXI write error, layout error, dma_abort)
+ * leaves the stream untouched and gives capture_end OK under either
+ * err_frame_policy (published; policy 0: the side is rewound, no dump;
+ * policy 1: released with error, P33). The dump of a capture is found by its
  * DMA buffer FRAME_ID = the context FRAME_ID and checked against the sensor
  * pattern. ISP IDMA reads nothing.
  *
  *   CAM_CASE=10  dump + FRAME_ID wrap (fx1_soc --camera-frame-id-preset 16381):
  *                5 frames, FRAME_IDs 16382, 16383, 1, 2, 3, all published, every
  *                dump exact and associated by FRAME_ID
- *   CAM_CASE=11  dump faults, err_frame_policy 0 (--csi-dma-fault write-error:106):
- *                no free side (seq 4), AXI write error (seq 5, line 9), DMA abort
- *                inside a frame (seq 7), layout error (seq 9: bytes_per_line
- *                below the line): each CSI_DROPPED with H lines, not published;
- *                the frames between and after published with exact dumps
- *   CAM_CASE=12  dump faults, err_frame_policy 1 (--csi-dma-fault write-error:42):
+ *   CAM_CASE=11  dump faults, err_frame_policy 0 (--csi-dma-fault write-error:109):
+ *                no free side (seq 4, follow 0): published, no dump; no free
+ *                side with follow 1 (seq 14): skipped whole, no context entry,
+ *                dropped without stream, seq 15 published with its dump;
+ *                AXI write error (seq 5, line 9), DMA abort inside a frame
+ *                (seq 7), layout error (seq 9: bytes_per_line below the line):
+ *                published, side rewound (no dump); the frames between and
+ *                after published with exact dumps
+ *   CAM_CASE=12  dump faults, err_frame_policy 1 (--csi-dma-fault write-error:43):
  *                AXI write error (seq 2, line 9), layout error (seq 4), DMA abort
  *                (seq 6): the side released with error, the frame published (P33)
  *   CAM_CASE=13  dump with stream stall / disable: ISP paused (TREADY 0) inside
  *                seq 3 for 5 frame periods (frames dropped, not published, the
- *                DMA stalls with the stream), then the stream path disabled inside
+ *                DMA stalls with the stream; a capture the DMA then refuses
+ *                because both sides hold dumps without a context entry is
+ *                published without a dump), then the stream path disabled inside
  *                a frame for 2 frame periods: the cut frame INVALID, not published,
  *                its dump and the dumps sent while disabled exact; frames after
  *                the re-enable published
@@ -105,16 +116,14 @@ HELPER void next_ctx(fx1_isp_ingress_ctx* c, uint32_t code)
 #if DUMP
 static void dma_program(uint16_t bytes_per_line)
 {
-    const fx1_csi2_dma_cfg d = {{CAM_ISP_SIDE(0), CAM_ISP_SIDE(1)},
-                                0x1000u,
-                                bytes_per_line,
-                                (uint8_t)(LINE_BYTES - bytes_per_line), /* stride stays 2W (M02, M04) */
-                                255u,
-                                0u,
-                                0u,
-                                1u,
-                                1u, /* RAW16, as the stream */
-                                (uint8_t)(CAM_CASE == 12 ? 1u : 0u)};
+    const fx1_csi2_dma_cfg d = {.base = {CAM_ISP_SIDE(0), CAM_ISP_SIDE(1)},
+                                .size = 0x1000u,
+                                .meta_area_size = FX1_CSI2_META_AREA_MIN,
+                                .bytes_per_line = bytes_per_line,
+                                .line_padding = (uint8_t)(LINE_BYTES - bytes_per_line), /* stride stays 2W (M02, M04) */
+                                .max_burst_len = 255u,
+                                .raw16 = 1u, /* RAW16, as the stream */
+                                .release_on_error = (uint8_t)(CAM_CASE == 12 ? 1u : 0u)};
     fx1_check(fx1_csi2_dma_config(&g_cam.csi, &d) == FX1_CSI2_OK, 0x50, "recover: CSI RAW DMA configured");
     fx1_check(fx1_csi2_dma_start(&g_cam.csi) == FX1_CSI2_OK, 0x51, "recover: CSI RAW DMA started");
 }
@@ -340,24 +349,28 @@ static void run_case(void)
 {
     fx1_isp_ingress_ctx c;
     expect_ok(0x100u); /* seq 1 */
-    /* seq 2, 3: published, sides held: seq 4 finds no free side (Refused) */
+    /* seq 2, 3: published, sides held: seq 4 finds no free side (Refused). With
+     * stream_follow_dma_drop 0 the stream is untouched (B1065): published, no dump. */
     next_ctx(&c, 0x140u);
     const int s2 = dump_valid(&c, publish(&c, 0x141u), 1, 0x142u);
     next_ctx(&c, 0x150u);
     const int s3 = dump_valid(&c, publish(&c, 0x151u), 1, 0x152u);
+    const uint32_t drops0 = fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_FRAME_DROP_COUNT);
     next_ctx(&c, 0x160u);
     fx1_check(c.seq == 4u, 0x161, "recover: seq 4");
-    refuse(&c, OUT(FX1_ISP_INGRESS_OUTCOME_CSI_DROPPED), 1, 0x162u);
+    (void)publish(&c, 0x162u);
     dump_none(&c, 0x164u);
+    fx1_check(fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_FRAME_DROP_COUNT) == drops0 + 1u, 0x163,
+              "recover: the DMA refusal counted by FRAME_DROP_COUNT");
     fx1_check(side_info((unsigned)s2).state == FX1_CSI2_BUF_SW_OWNED_VALID &&
                   side_info((unsigned)s3).state == FX1_CSI2_BUF_SW_OWNED_VALID,
               0x165, "recover: held sides untouched by the refused capture");
     side_release((unsigned)s2);
     side_release((unsigned)s3);
-    /* seq 5: AXI write error (line 9) -> rewound */
+    /* seq 5: AXI write error (line 9) -> rewound, the frame published (D61) */
     next_ctx(&c, 0x170u);
     fx1_check(c.seq == 5u, 0x171, "recover: seq 5");
-    refuse(&c, OUT(FX1_ISP_INGRESS_OUTCOME_CSI_DROPPED), 1, 0x172u);
+    (void)publish(&c, 0x172u);
     dump_none(&c, 0x174u);
     fx1_csi2_dma_fault f;
     (void)fx1_csi2_get_dma_fault(&g_cam.csi, &f);
@@ -367,24 +380,53 @@ static void run_case(void)
                   (f.addr & 0xFFFFu) == 9u * LINE_BYTES,
               0x175, "recover: AXI fault trace: one SLVERR at line 9");
     expect_ok(0x180u); /* seq 6 */
-    /* seq 7: DMA abort inside the frame -> rewound (policy 0) */
+    /* seq 7: DMA abort inside the frame -> rewound (policy 0), published (D61) */
     inside_next_frame(0x190u);
     fx1_check(fx1_csi2_dma_abort(&g_cam.csi, 2000) == FX1_CSI2_OK, 0x191, "recover: DMA abort inside a frame");
     next_ctx(&c, 0x1A0u);
     fx1_check(c.seq == 7u, 0x1A1, "recover: seq 7");
-    refuse(&c, OUT(FX1_ISP_INGRESS_OUTCOME_CSI_DROPPED), 1, 0x1A2u);
+    (void)publish(&c, 0x1A2u);
     dump_none(&c, 0x1A4u);
     dma_program(LINE_BYTES);
     expect_ok(0x1B0u); /* seq 8 */
-    /* seq 9: layout error */
+    /* seq 9: layout error -> rewound, published (D61) */
     dma_reprogram(BAD_LINE_BYTES);
     next_ctx(&c, 0x1C0u);
     fx1_check(c.seq == 9u, 0x1C1, "recover: seq 9");
-    refuse(&c, OUT(FX1_ISP_INGRESS_OUTCOME_CSI_DROPPED), 1, 0x1C2u);
+    (void)publish(&c, 0x1C2u);
     dump_none(&c, 0x1C4u);
     dma_reprogram(LINE_BYTES);
     expect_ok(0x1D0u); /* seq 10 */
     expect_ok(0x1E0u); /* seq 11 */
+    /* stream_follow_dma_drop 1 (B1064): seq 12, 13 held, seq 14 finds no free
+     * side and is skipped whole on the stream: no beat, no context entry, one
+     * capture dropped without stream at the ingress, nothing admitted. */
+    fx1_check(fx1_csi2_stream_follow_dma_drop(&g_cam.csi, 1) == FX1_CSI2_OK, 0x1F0,
+              "recover: stream_follow_dma_drop 1");
+    next_ctx(&c, 0x200u);
+    fx1_check(c.seq == 12u, 0x201, "recover: seq 12");
+    const int s12 = dump_valid(&c, publish(&c, 0x202u), 1, 0x203u);
+    next_ctx(&c, 0x210u);
+    const int s13 = dump_valid(&c, publish(&c, 0x211u), 1, 0x212u);
+    fx1_isp_ingress_counters k0, k1;
+    fx1_isp_ingress_read_counters(&g_ing, &k0);
+    const uint32_t drops1 = fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_FRAME_DROP_COUNT);
+    const uint64_t end = fx1_mtime() + direct_ticks(2u * DIRECT_FRAME_US);
+    do {
+        fx1_isp_ingress_read_counters(&g_ing, &k1);
+    } while (k1.drop_no_stream == k0.drop_no_stream && fx1_mtime() < end);
+    fx1_log_hex("  dropped no stream", k1.drop_no_stream - k0.drop_no_stream);
+    fx1_check(k1.drop_no_stream == k0.drop_no_stream + 1u && k1.frames_admitted == k0.frames_admitted, 0x220,
+              "recover: seq 14 skipped whole (dropped without stream, nothing admitted)");
+    fx1_check(fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_FRAME_DROP_COUNT) == drops1 + 1u, 0x221,
+              "recover: the refusal counted by FRAME_DROP_COUNT");
+    fx1_check(!fx1_isp_ingress_ctx_ready(&g_ing), 0x222, "recover: no context entry for the skipped capture");
+    side_release((unsigned)s12);
+    side_release((unsigned)s13);
+    fx1_isp_ingress_ctx c15;
+    next_ctx(&c15, 0x230u);
+    fx1_check(c15.seq == 15u, 0x231, "recover: seq 15 next (seq 14 had no context entry)");
+    dump_valid(&c15, publish(&c15, 0x232u), 0, 0x233u);
 }
 #elif CAM_CASE == 12
 static void run_case(void)
@@ -423,12 +465,23 @@ static void run_case(void)
     direct_isp_wr(FX1_ISP_COMMON_CTRL_OFFSET, 0);
     direct_spin_us(5u * DIRECT_FRAME_US);
     direct_isp_wr(FX1_ISP_COMMON_CTRL_OFFSET, FX1_ISP_COMMON_CTRL_ISP_EN_MASK);
-    unsigned after = 0, failed = 0, orphans = 0;
+    unsigned after = 0, failed = 0, orphans = 0, refused_ok = 0;
+    const uint32_t drops0 = fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_FRAME_DROP_COUNT);
     for (unsigned k = 0; after < 2u && k < 16u; ++k) {
         next_ctx(&c, 0x130u);
         orphans += dump_orphans(c.frame_id, 0x13Au);
         if (c.outcome == FX1_ISP_INGRESS_OUTCOME_OK) {
-            dump_valid(&c, publish(&c, 0x131u), 0, 0x132u);
+            const uint32_t n = publish(&c, 0x131u);
+            /* A capture claimed while both sides held dumps without a context
+             * entry was refused by the DMA: with stream_follow_dma_drop 0 its
+             * stream is whole, so it is published without a dump (MAS14 B1065,
+             * D61 revised); the refusal is checked on FRAME_DROP_COUNT below. */
+            if (side_of(c.frame_id, FX1_CSI2_BUF_SW_OWNED_VALID) >= 0) {
+                dump_valid(&c, n, 0, 0x132u);
+            } else {
+                dump_none(&c, 0x133u);
+                ++refused_ok;
+            }
             ++after;
             continue;
         }
@@ -447,7 +500,10 @@ static void run_case(void)
         }
     }
     fx1_log_hex("  dumps without a context entry", orphans);
+    fx1_log_hex("  published without a dump (DMA refused)", refused_ok);
     fx1_check(after == 2u && failed >= 1u, 0x138, "recover: back-pressure drop, then frames published");
+    fx1_check(fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_FRAME_DROP_COUNT) - drops0 >= refused_ok, 0x139,
+              "recover: every frame published without a dump was a DMA refusal (FRAME_DROP_COUNT)");
     /* Stream path disabled inside a frame for 2 frame periods; the DMA keeps dumping. */
     inside_next_frame(0x140u);
     fx1_check(fx1_csi2_stream_config(&g_cam.csi, 0, 1) == FX1_CSI2_OK, 0x141, "recover: stream off inside a frame");

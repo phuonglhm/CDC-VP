@@ -26,8 +26,10 @@ struct OutBeat {
 
 // Static configuration of the two output paths, from the CSR (C27).
 struct FbConfig {
-    bool axis_enable = false, stream_raw16 = false;  // STREAM_CONFIG
+    bool axis_enable = false, stream_raw16 = false;  // STREAM_CONFIG (bit 1: 1 = RAW16, CSR14)
     bool dma_enable = false, dma_raw16 = false;      // DMA_CONTROL
+    // Appended last: tests initialise the four fields above by position.
+    bool follow_dma_drop = false;                    // STREAM_CONFIG.stream_follow_dma_drop (V4.3)
 };
 
 // ---------------------------------------------------------------- Block 8
@@ -98,11 +100,22 @@ public:
     const AxisBeat& beat() const { return out_; }
     bool fbs_ready() const { return st_ != State::Passthrough || !skid_valid_; }
     // One edge. tready: TREADY sampled this cycle; fbs: head of the stream FIFO
-    // (valid with fbs_valid). Returns true when the fbs beat was taken.
-    bool clock(bool tready, bool fbs_valid, const OutBeat& fbs, bool abort_req, uint8_t abort_mask, bool axis_enable);
+    // (valid with fbs_valid). skip_req / skip_mask: asm_skip_req / asm_skip_mask
+    // of Control FSM; vc_exposure_map: PROTOCOL_CONFIG bit 12 (TID map, B1259).
+    // Returns true when the fbs beat was taken.
+    bool clock(bool tready, bool fbs_valid, const OutBeat& fbs, bool abort_req, uint8_t abort_mask, bool axis_enable,
+               bool skip_req = false, uint8_t skip_mask = 0, bool vc_exposure_map = false);
+    // axis_in_tid (Table 668): the exposure index of a channel.
+    static uint8_t map_tid(uint8_t vc, bool vc_exposure_map) {
+        vc &= 3u;
+        return vc_exposure_map ? static_cast<uint8_t>((vc & 2u) | (~vc & 1u)) : vc;
+    }
     bool abort_done() const { return abort_done_; }  // pulse of the last edge (observation)
     State state() const { return st_; }
     bool line_open() const { return line_open_; }
+    uint8_t line_tid() const { return line_tid_; }
+    std::array<bool, 2> pass() const { return pass_; }
+    std::array<bool, 2> skip_arm() const { return skip_arm_; }
     bool quiescent() const { return st_ == State::Passthrough && !out_valid_ && !skid_valid_ && abort_mask_ == 0; }
     // VP observer: the output or skid register holds a beat of capture `seq`.
     bool holds(uint64_t seq) const {
@@ -128,6 +141,7 @@ private:
     uint64_t last_seq_ = 0;  // VP sideband of the last beat accepted (abort beats)
     uint16_t last_tag_ = 0;
     std::array<bool, 2> pass_{true, true};
+    std::array<bool, 2> skip_arm_{};  // Frame Gate skip requests (B1288)
     bool abort_done_ = false;
 };
 

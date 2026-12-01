@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Check an fx1_soc --bw-report event log (plan CSI_ISP_BW1, schema fx1-bw/1).
+"""Check an fx1_soc --bw-report event log (plan CSI_ISP_BW1, schema fx1-bw/2, fx1-bw/1 read).
 
   check_bw_report.py check REPORT [--dump-dir DIR] [--uart-log LOG]
                      [--golden camera_isp_golden.h] [--direct-only] [--min-good N]
@@ -98,8 +98,9 @@ def check(args):
             raise SystemExit(2)
     ev = load(report)
     bad = []
-    if not ev or ev[0].get("ev") != "header" or ev[0].get("schema") != "fx1-bw/1":
-        bad.append("no fx1-bw/1 header on the first line")
+    schema = ev[0].get("schema") if ev and ev[0].get("ev") == "header" else None
+    if schema not in ("fx1-bw/1", "fx1-bw/2"):
+        bad.append("no fx1-bw/1 or fx1-bw/2 header on the first line")
     if not ev or ev[-1].get("ev") != "footer" or ev[-1].get("complete") != 1:
         bad.append("incomplete report: no footer with complete=1 on the last line")
     if bad:
@@ -124,6 +125,12 @@ def check(args):
     for k in resps:
         if k not in issues:
             bad.append(f"DMA {k} response without an issue")
+    # fx1-bw/2 (IP 1.2.0): every MIPI_DMA write names its AXI ID {stream,
+    # buffer}: 0/1 RAW of buffer 0/1, 2/3 metadata record of buffer 0/1.
+    if schema == "fx1-bw/2":
+        for (m, i), i_ in issues.items():
+            if m == "MIPI_DMA" and i_["w"] and i_.get("axid") not in (0, 1, 2, 3):
+                bad.append(f"DMA {(m, i)}: MIPI_DMA write without an AXI ID 0..3 (fx1-bw/2)")
     res_fs = ev[0].get("time_resolution_fs", 1)
     # DMA status: no error response unless expected, exactly as many as expected.
     for m in ("MIPI_DMA", "ISP_IDMA", "ISP_ODMA"):
@@ -168,7 +175,7 @@ def check(args):
     if opts["direct"]:
         mipi_w = sum(i_["n"] for (m, _), i_ in issues.items() if m == "MIPI_DMA" and i_["w"])
         idma_r = sum(i_["n"] for (m, _), i_ in issues.items() if m == "ISP_IDMA" and not i_["w"])
-        if mipi_w:
+        if mipi_w:  # RAW and metadata records alike
             bad.append(f"direct-only: MIPI_DMA wrote {mipi_w} bytes")
         if idma_r:
             bad.append(f"direct-only: ISP_IDMA read {idma_r} bytes")
@@ -188,6 +195,9 @@ def check(args):
         elif t == "axis_capture":
             cap(e["seq"])["axis"] = e
         elif t == "rx_frame" and e["seq"]:
+            if "rx" in cap(e["seq"]):  # a second channel of one capture (dual-VC)
+                bad.append(f"seq {e['seq']}: more than one rx_frame (VC {cap(e['seq'])['rx'].get('vc')} and "
+                           f"{e.get('vc')}): dual-VC captures are not supported by this report (linear FX1)")
             cap(e["seq"])["rx"] = e
         elif t == "isp_admit":
             cap(e["seq"])["admit"] = e
@@ -336,6 +346,12 @@ def selftest(args):
             out.append((name, bool(got[0])))
 
     variant("no footer", lambda l: l[:-1])
+    def dual_rx(l):  # V7.2: a second channel's rx_frame for one capture is refused, not merged
+        k = next(i for i, x in enumerate(l) if x["ev"] == "rx_frame" and x.get("seq"))
+        twin = dict(l[k])
+        twin["vc"] = 1
+        return l[:k + 1] + [twin] + l[k + 1:]
+    variant("second rx_frame (VC1) of one capture", dual_rx)
     def drop_resp(l):
         k = next(i for i, x in enumerate(l) if x["ev"] == "dma" and x["ph"] == "resp")
         return l[:k] + l[k + 1:]

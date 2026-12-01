@@ -26,6 +26,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -50,6 +51,7 @@ public:
         std::uint64_t bytes;    // data length
         bool byte_enable;       // a byte-enable array was attached
         sc_core::sc_time when;  // effective issue time
+        int axi_id = -1;        // AXI ID when the master tags it (set_id_of), else -1 (fx1-bw/2)
     };
     virtual void dma_issue(const issue& i) = 0;
     virtual void dma_response(unsigned master, std::uint64_t id, const sc_core::sc_time& when, bool ok) = 0;
@@ -83,6 +85,9 @@ public:
         sink_ = sink;
         master_ = master;
     }
+    // The AXI ID of a transaction, for masters whose payload carries one (the
+    // CSI-2 RX: AWID 0/1 RAW, 2/3 metadata, IP 1.2.0); -1 when unknown.
+    void set_id_of(std::function<int(const tlm::tlm_generic_payload&)> f) { id_of_ = std::move(f); }
 
     // "<master> reads=N read_bytes=N read_done=N read_errors=N [read_lo= read_hi=]
     //  writes=... outstanding=N [windows=LO-HI,... outside=N]" (one line,
@@ -132,8 +137,10 @@ private:
         std::uint64_t id = 0;
         if (sink_) {
             id = ++ids_;
-            sink_->dma_issue({master_, id, t.is_write(), a, n, t.get_byte_enable_ptr() != nullptr,
-                              sc_core::sc_time_stamp() + d});
+            DmaEventSink::issue iss{master_, id, t.is_write(), a, n, t.get_byte_enable_ptr() != nullptr,
+                                    sc_core::sc_time_stamp() + d};
+            iss.axi_id = id_of_ ? id_of_(t) : -1;
+            sink_->dma_issue(iss);
         }
         out->b_transport(t, d);
         ++c.done;
@@ -147,6 +154,7 @@ private:
     std::uint64_t outside_ = 0;
     DmaEventSink* sink_ = nullptr;
     unsigned master_ = 0;
+    std::function<int(const tlm::tlm_generic_payload&)> id_of_;
     std::uint64_t ids_ = 0;
 };
 

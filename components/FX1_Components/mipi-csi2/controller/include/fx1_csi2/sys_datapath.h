@@ -7,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 
 #include "fx1_csi2/dma_engine.h"
+#include "fx1_csi2/error_capture.h"
 #include "fx1_csi2/frame_control.h"
 #include "fx1_csi2/lane_management.h"
 #include "fx1_csi2/packet_analyzer.h"
@@ -36,8 +38,11 @@ public:
     virtual ~CaptureObserver() = default;
     // At the capture's Frame Start (sensor FS / TPG frame), before its SOF beat.
     virtual void capture_start(uint64_t seq, uint16_t frame_id, uint64_t timestamp_ns, uint32_t epoch) = 0;
-    // From the capture ledger, in Frame Start order (Ok: delivered with its FE;
-    // MissingFe: closed by the next FS; Dropped: Control FSM or DMA drop).
+    // From the capture ledger, per capture as soon as its own outcome is known
+    // (its end and the DMA claim decision), not behind an older capture that is
+    // still open (V8 review F2); always before its capture_stream_end. Ok:
+    // delivered with its FE; MissingFe: closed by the next FS; Dropped: Control
+    // FSM drop (stream skip with stream_follow_dma_drop = 1 included).
     virtual void capture_end(uint64_t seq, CaptureOutcome outcome) = 0;
     // The capture has ended, no beat of it remains in the stream path (Line
     // Buffer, Format Bridge stream side, master registers) and no abort beat
@@ -58,11 +63,18 @@ public:
     virtual void sys_line_buffer_full() = 0;          // rise(linebuffer_full && !active_sel): IRQ 12
     virtual void sys_line_buffer_overflow() = 0;      // rise(linebuf_overflow): IRQ 13, sticky
     virtual void sys_cdc_overflow() = 0;              // VP: CDC FIFO overflow (C25): IRQ 13
-    // Capture ledger (M19): every capture that opens ends once, as dropped or
-    // delivered (D06, C34).
-    virtual void sys_frame_dropped() = 0;             // IRQ 14, FRAME_DROP_COUNT
-    virtual void sys_capture_start(uint16_t frame_id, uint64_t timestamp_ns) = 0;  // TIMESTAMP (C30)
-    virtual void sys_capture_done() = 0;              // delivered: IRQ 15, FRAME_COUNT
+    // Capture events (migration D01/D02, CSR14 RD!G87/G122/G123/G183):
+    // frame_drop_pulse of Control FSM (capture_dropped or dma_drop at the end of
+    // the capture): IRQ 14 and FRAME_DROP_COUNT.
+    virtual void sys_frame_dropped() = 0;
+    // Every capture_end: FRAME_COUNT + 1; done (not dropped): TIMESTAMP_LO/HI take
+    // the capture's lead-FS timestamp and IRQ 15 (frame_received) is raised.
+    virtual void sys_capture_end(uint16_t frame_id, bool done, uint64_t timestamp_ns) = 0;
+    // Error Capture Unit wrote ERROR_CAPTURE (Block 11, B1181).
+    virtual void sys_error_capture(uint32_t value) = 0;
+    // A metadata payload word was lost on a full staging FIFO: BUFFER_STATUS
+    // bit 18 (sticky) and IRQ 13 (Block 9 B0939).
+    virtual void sys_meta_overflow() = 0;
     virtual void sys_published(unsigned vc, const FrameInfo& info) = 0;
     virtual void sys_resolution_mismatch(unsigned vc) = 0;  // IRQ 20
     virtual void sys_err_wc_align() = 0;                    // IRQ 21
@@ -95,6 +107,10 @@ public:
     void set_axis_sink(AxisSink* s) { axis_sink_ = s; }
     void set_capture_observer(CaptureObserver* o) { obs_ = o; }
     void set_epoch(uint32_t e) { epoch_ = e; }  // epoch reported with capture_start
+    // Reset Gate of Interrupt & Error Aggregator (MAS14 B1137), owned by the
+    // controller: while it holds, the ERROR_CAPTURE triggers are blocked; the
+    // Capture Tracker keeps following cur_frame_id (B1141).
+    void set_evt_block(std::function<bool()> f) { evt_block_ = std::move(f); }
     void debug_set_frame_id_counter(uint16_t v) { fc_.debug_set_frame_id_counter(v); }  // TEST ONLY
 
     // rxbyteclkhs side: one word written at time t_ps. A full FIFO loses words (C25).
@@ -127,11 +143,15 @@ public:
     // VP observer bookkeeping: ended captures awaiting their stream boundary,
     // and its bound (each one keeps a beat of the path, one more for the abort).
     std::size_t stream_wait_size() const { return stream_wait_.size(); }
+    std::size_t ledger_size() const { return ledger_.size(); }  // VP observer, V8 review F2
     std::size_t stream_wait_bound() const { return p_.line_buffer_depth + p_.stream_fifo_depth + 4; }
     const TpgMux& tpg_mux() const { return mux_; }
     const TestPatternGenerator& tpg() const { return tpg_; }
     DmaEngine& dma() { return dma_; }
+    // BUFFER_RELEASE.release_bufN (release_buf pulse to the Buffer FSM).
+    void buffer_release(unsigned side) { release_req_[side & 1] = true; }
     const DmaEngine& dma() const { return dma_; }
+    const ErrorCaptureUnit& error_capture_unit() const { return ecu_; }
     // Resolve the capture ledger with the DMA outcomes available now (also
     // called by the DMA worker right after a response, M12 ordering).
     void resolve_ledger();
@@ -163,12 +183,14 @@ private:
     AxisSink* axis_sink_ = nullptr;
     CaptureObserver* obs_ = nullptr;
     uint32_t epoch_ = 0;
+    std::function<bool()> evt_block_;
     // Ended captures not yet reported by capture_stream_end: only those still
     // resident in the stream path (a beat in the Line Buffer, Format Bridge
     // stream side or master registers, or the one a pending abort carries), so
     // at most stream_wait_bound() entries (D2a review F2).
     std::deque<uint64_t> stream_wait_;
     bool stream_resident(uint64_t seq) const;
+    bool terminal_pending(uint64_t seq) const;
     void observe_stream_ends();
 
     std::deque<CdcEntry> cdc_;
@@ -186,6 +208,14 @@ private:
     FrameContext fc_;
     ControlFsm ctl_;
     DmaEngine dma_;
+    ErrorCaptureUnit ecu_;
+    ErrorCaptureUnit::In ecu_in_;  // triggers of the current cycle
+    bool wc_unknown_ = false;      // truncated header this cycle (D10): trigger 3 with channel unknown
+    std::array<bool, 2> release_req_{};  // BUFFER_RELEASE pulses, applied at the end of the next cycle
+    // Captures whose terminal is not yet reported: at most the two open slots
+    // plus the ended ones waiting one cycle for the claim decision (V8 review
+    // F2). Keyed by the 64-bit sequence; the DMA outcome by FRAME_ID, which
+    // cannot repeat among entries this young.
     struct LedgerEntry {
         uint16_t id = 0;
         uint64_t seq = 0;          // VP observer

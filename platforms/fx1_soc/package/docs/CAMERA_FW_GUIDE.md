@@ -42,11 +42,75 @@ Bring-up order (as `camera/camera.c` does it):
 
 1. I2C0 open; sensor probe (`model_id` 0xF1C5); sensor mode (standby).
 2. CSI-2 RX probe; D-PHY start with the sensor's lane count; AXIS path off;
-   `EXPECTED_RESOLUTION` = height << 16 | width; DMA configured and started;
+   `EXPECTED_RESOLUTION` = height << 16 | width; DMA configured (sides and
+   `meta_area_size`, see the IP 1.2.0 section) and started;
    interrupts enabled at the controller and at the PLIC (source 7).
 3. Sensor stream on. Each frame ends with `BUF_DONE_OK` (or `BUF_DONE_ERR`)
    on a side; read it, then release the side.
 4. Stream off: the frame in progress still completes; then stop the DMA.
+
+## CSI-2 RX IP 1.2.0: what changed for firmware
+
+The controller is IP 1.2.0 (`IP_VERSION` 0x0001_0200, register map of the
+CSR v1.4 workbook). The driver accepts exactly this version
+(`fx1_csi2_probe` returns `FX1_CSI2_ENODEV` otherwise): firmware built for
+IP 1.1.0 does not run unchanged.
+
+- **DMA layout.** One buffer side occupies `2 × (size + meta_area_size)`
+  bytes from its base: RAW channel 0 at `base`, RAW channel 1 at
+  `base + size` (reserved on a single-exposure sensor), the metadata record
+  of channel 0 at `base + 2·size`, of channel 1 after it.
+  `fx1_csi2_dma_cfg.meta_area_size` is at least `FX1_CSI2_META_AREA_MIN`
+  (0x80); `fx1_csi2_meta_area_size(emb_bytes)` gives a 64-byte aligned value
+  for a largest embedded payload. `fx1_csi2_buffer_span()` gives the span;
+  the driver refuses overlapping sides and sides past 4 GiB.
+- **Metadata.** Each completed side carries a 9-word record per channel
+  (frame_id, Frame Start timestamp in ns, line and byte counts, embedded
+  counters, error summary). `fx1_csi2_meta_read()` decodes one;
+  `fx1_csi2_meta_offset()` gives its offset. The camera manager copies the
+  record into `fx1_camera_frame.meta` when the side completes
+  (`meta_valid`), so it stays the frame's record after the side is reused;
+  the CLI prints it (`meta:` line).
+- **Completion.** `frame_received` is raised at the capture's end, before
+  the side's last DMA response. A side is complete when it reads
+  `SW_OWNED_VALID` / `SW_OWNED_ERROR` (or with `BUF_DONE_OK` / `BUF_DONE_ERR`);
+  never use `frame_received` as "the data is in DDR".
+- **Stream path.** `STREAM_CONFIG.stream_format`: 0 = packed, 1 = RAW16
+  (reset 0x1, enabled and packed). `fx1_csi2_stream_follow_dma_drop()`
+  selects whether a capture the DMA drops (no free side) is also skipped on
+  the stream.
+- **Resets.** `CORE_STATUS.reset_in_progress` is `soft_reset` or the D-PHY
+  reset sequence only; the writes still in flight are reported by
+  `DMA_STATUS.dma_busy`. `fx1_csi2_soft_reset()` waits for both and clears
+  `IRQ_STATUS` after the reset tail; `fx1_csi2_full_reset()` is refused
+  (`FX1_CSI2_ESTATE`) while `dma_busy` = 1. Events in the 256 sys_clk cycles
+  after a reset are not recorded.
+- **Interrupts.** `IRQ_STATUS.stop_state` (bit 11) is the clock lane
+  entering Stop State, not a data lane. `PHY_STATUS.cl_ulps` (bit 1) is set
+  from clock-lane ULPS entry until Mark-1; `cl_ulps_line` (bit 3) stays set
+  until the clock lane is back in Stop State. On this VP `cl_ulps` comes from
+  a PHY signal the delivered PHY macro does not export (VP integration
+  deviation, D74): do not rely on it for silicon until the PHY owner confirms.
+- **Bring-up step 13.** After the sensor is told to stream, call
+  `fx1_csi2_wait_stream_ready(dev, timeout_us)`: it waits for the HS clock
+  (`PHY_STATUS.cl_rxclkactivehs`) and confirms `active_lanes_applied` =
+  `active_lanes` (MAS14 B1592). `FX1_CSI2_ETIMEDOUT`: no HS clock;
+  `FX1_CSI2_ELANES`: the lane count was not confirmed. With a non-continuous
+  clock lane the first HS burst can come a frame period after stream-on: give
+  it the frame period plus the sensor's start-up, not a fixed 2 ms. The camera
+  manager does this in `fx1_camera_start` (two frame periods + 1 ms) for the
+  sensor; the TPG skips it.
+- **Direct path with the RAW dump.** A capture the CSI DMA refuses (no free
+  side) still reaches the ISP whole when `stream_follow_dma_drop` = 0 and is
+  published (no dump; `FRAME_DROP_COUNT` and IRQ 14 count the refusal); with
+  `stream_follow_dma_drop` = 1 it is skipped whole and never published.
+- **FX1 build parameters.** `DMA_ATTR.max_outstanding` reads **1** on
+  fx1_soc: the CSI DMA (RAW and metadata writes) has one write in flight. The
+  CSI-2 component's default is 8; FX1 uses 1 because its single DDR port and
+  DDR-fetching CPU are starved by more (the ISP DMA is not limited). The
+  sensor model's clock lane is non-continuous by default (a VP deviation from
+  the MAS, for host speed); `fx1_soc --camera-clock continuous` selects the
+  MAS behaviour (about five times slower to simulate).
 
 ## Camera manager (`drivers/camera/fx1_camera.h`)
 

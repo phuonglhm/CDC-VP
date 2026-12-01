@@ -123,7 +123,11 @@ typedef struct fx1_camera_cfg {
     uint32_t lanes;                    /* sensor: 1, 2, 4 */
     uint16_t line_length, frame_length;/* sensor timing (CCS) */
     /* buffers (16-byte aligned); direct: csi_side / staging unused */
-    uint32_t csi_side[2], csi_side_size;
+    /* IP 1.2.0 layout (MAS14 Table 6-74): each side spans
+     * 2 x (csi_side_size + META_AREA_SIZE): RAW ch0 at csi_side[n] (the ISP
+     * reads it in zero copy), RAW ch1 reserved, then the metadata areas.
+     * csi_meta_size 0: the minimum 0x80 (no embedded data). */
+    uint32_t csi_side[2], csi_side_size, csi_meta_size;
     uint32_t staging[FX1_ISP_NUM_BUFFERS]; /* RAW10: ISP inputs; unused with RAW12 */
     uint32_t y[FX1_ISP_NUM_BUFFERS], uv[FX1_ISP_NUM_BUFFERS];
     uint32_t y_stride, uv_stride;      /* >= ISP output width, multiples of 16 */
@@ -160,6 +164,13 @@ typedef struct fx1_camera_frame {
     uint16_t epoch;        /* CSI epoch at the capture start */
     uint64_t ts_ns;        /* FS timestamp */
     uint32_t isp_frame;    /* ISP frame ID (statistics, TUNE_CHx_BUFn_FRAME) */
+    /* Appended (IP 1.2.0, migration V6.1). Memory path: the CSI-2 metadata
+     * record of the capture's lead channel (VC0), copied from the side when it
+     * completed, so it stays the record of this frame after the side is reused
+     * (immutable snapshot). meta_valid 0: none (direct path, or no version-1
+     * record with the side's FRAME_ID, counted in stats.meta_mismatch). */
+    int meta_valid;
+    fx1_csi2_meta meta;
 } fx1_camera_frame;
 
 typedef struct fx1_camera_stats {
@@ -175,6 +186,7 @@ typedef struct fx1_camera_stats {
     uint32_t direct_failed[FX1_CAMERA_OUTCOMES]; /* entries not published, by OUTCOME code */
     uint32_t direct_no_output;         /* OK entry without a DONE output carrying its TAG (never expected) */
     uint32_t stop_csi_resets;          /* direct stop: CSI-2 soft resets that ended a capture left without terminal */
+    uint32_t meta_mismatch;            /* memory: valid side without a version-1 record of its FRAME_ID (never expected) */
 } fx1_camera_stats;
 
 typedef struct fx1_camera {
@@ -196,6 +208,8 @@ typedef struct fx1_camera {
     uint32_t side_capture[2];
     uint16_t side_frame_id[2];
     unsigned side_input[2];
+    int side_meta_ok[2];               /* side_meta holds the side's record (V6.1) */
+    fx1_csi2_meta side_meta[2];
     /* frames in the ISP, by sequence (seq % 16) */
     fx1_camera_frame rec[16];
     /* completed frames, oldest first */
@@ -228,9 +242,15 @@ int fx1_camera_probe(fx1_camera* cam, const fx1_csi2_hal* csi_hal, const fx1_isp
  * SOURCE = direct, every output armed. Only from state 0: switching path or
  * source needs stop first. */
 int fx1_camera_configure(fx1_camera* cam, const fx1_camera_cfg* cfg);
-/* DMA start and sensor stream on (TPG: DMA start only). On an error the
- * manager stays configured (state 1), the CSI-2 DMA possibly started:
- * fx1_camera_stop cleans up (M6b review F1). */
+/* DMA start and sensor stream on (TPG: DMA start only), then, sensor only, MAS
+ * step 13 (MAS14 B1592): the clock lane in HS and PROTOCOL_CONFIG.
+ * active_lanes_applied = active_lanes, within two frame periods of the
+ * programmed timing + 1 ms (fx1_csi2_wait_stream_ready): with a
+ * non-continuous clock lane start can take up to that long.
+ * FX1_CAMERA_ETIMEOUT: no HS clock seen; FX1_CAMERA_EDEV: the lane count was
+ * not confirmed, or a driver call failed. On an error the manager stays
+ * configured (state 1), the CSI-2 DMA possibly started and the sensor possibly
+ * streaming: fx1_camera_stop cleans up (M6b review F1). */
 int fx1_camera_start(fx1_camera* cam);
 /* TPG: exactly one frame, state 2 only. FX1_CAMERA_ESTATE, nothing written,
  * while a stop is pending (EBUSY returned, not yet completed): only stop may

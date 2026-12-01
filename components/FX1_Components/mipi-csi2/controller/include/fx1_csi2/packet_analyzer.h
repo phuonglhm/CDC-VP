@@ -75,7 +75,7 @@ public:
 struct PaConfig {
     uint8_t metadata_dt = 0x12;
     bool metadata_capture_en = false;
-    uint8_t supported_vc_mask = 0x1;  // D09 linear profile: {VC0}
+    uint8_t supported_vc_mask = 0x3;  // VC0 and VC1 (MAS14 Block 3)
 };
 
 class PacketAnalyzer {

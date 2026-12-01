@@ -53,6 +53,11 @@
 #define FX1_H264_H265_CSR_BASE  FX1_U32(0x11020000) /* reserved                       */
 #define FX1_ETH_CSR_BASE        FX1_U32(0x11030000) /* Ethernet MAC CSR (local offsets) */
 #define FX1_MIPI_CSR_BASE       FX1_U32(0x11040000) /* CSI-2 RX; fx1_soc --camera only */
+/* CSI-2 RX build parameter of this platform (migration D62, approved
+ * 30/11/2026): MAX_OUTSTANDING = 1 for the CSI DMA (RAW and metadata writes),
+ * read back in DMA_ATTR.max_outstanding. The component default is 8; the ISP
+ * ODMA is not limited by it. */
+#define FX1_CSI2_MAX_OUTSTANDING 1u
 #define FX1_ISP_INGRESS_BASE    FX1_U32(0x11050000) /* VP only, not on silicon: ISP_INGRESS,
                                                        the ISP's pixel source select of the
                                                        direct CSI-2 -> ISP path (fx1_isp/

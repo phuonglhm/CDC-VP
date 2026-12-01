@@ -1,4 +1,6 @@
-# fx1_soc bandwidth report (`--bw-report`, schema `fx1-bw/1`)
+# fx1_soc bandwidth report (`--bw-report`, schema `fx1-bw/2`)
+
+Schema history: `fx1-bw/1` (BW0–BW4, IP 1.1.0); `fx1-bw/2` (IP 1.2.0 migration V7.2) adds `axid` to MIPI_DMA issues; the checker and the report read both. The report splits MIPI_DMA writes into RAW and META rows ("of which", not added to the totals). Direct-only: no MIPI_DMA write at all, RAW or metadata.
 
 VP-only instrumentation for the CSI → ISP bandwidth measurement (plan
 `CSI_ISP_BANDWIDTH_MEASUREMENT_PROPOSAL_20261126.md`, milestone BW1). It is
@@ -55,7 +57,7 @@ Every line carries an `ev` field. The table describes each event.
 | `axis_capture` | at the capture's stream boundary | AXI4-Stream totals of that capture (see below) |
 | `axis_capture_open` | end of run | The same totals, for a capture whose boundary never came. `seq` = 0 collects beats outside any capture (for example the null abort beat of a stream disable). |
 | `axis_window` / `rx_window` | once simulation time has passed the effective STOP, or at the end of the run | The same totals, counted only over handshakes and payload bytes **whose own time lies in `[effective START, effective STOP)`**. A mark can arrive before its effective time (an initiator's annotated delay), so window membership comes from timestamps, not from the callback order. Data at the exact time of START is in, data at the exact time of STOP is out, whichever callback runs first within that simulation time: the recorder keeps the current tick's AXIS and payload data apart and assigns it once time has moved past it, when every mark that takes effect at that time is known. DMA events are filtered by the same rule (`start <= t < stop`) in the report. `rx_window` gives `image_bytes`, `other_bytes`, `packets`, `t_start`, `t_stop`, and `drained`: 1 when the STOP time was passed before the window was written, 0 when the run ended first. Several windows are allowed. |
-| `dma` | each MIPI_DMA / ISP_IDMA / ISP_ODMA transaction | `ph` = `issue`: `m`, `id`, `w`, `a`, `n` (bytes), `be`, `t` = issue time. `ph` = `resp`: `m`, `id`, `ok`, `t` = response time. See "DMA times" below. |
+| `dma` | each MIPI_DMA / ISP_IDMA / ISP_ODMA transaction | `ph` = `issue`: `m`, `id`, `w`, `a`, `n` (bytes), `be`, `axid` (MIPI_DMA only, fx1-bw/2: the AXI ID {stream, buffer} of IP 1.2.0 — 0 / 1 RAW of buffer 0 / 1, 2 / 3 metadata of buffer 0 / 1), `t` = issue time. `ph` = `resp`: `m`, `id`, `ok`, `t` = response time. See "DMA times" below. |
 | `isp_admit` / `isp_drop` | ISP stream ingress | admit: `seq`, `epoch`, `frame_id`, `tag`. drop: `seq`, `reason` (`FX1_ISP_INGRESS_DROP_REASON_*`). |
 | `output` | ODMA end of one frame | `how` (done / failed / aborted), `n`, `seq` (0 for a memory-path frame), `direct`, `tag`, `ch`, `slot`, `frame_id`, `w`, `h`, `y_base`, `uv_base`, `y_stride`, `uv_stride`, `writes`, `write_bytes`, `t_first_write_issue`, `t_last_write_response`, `t_end` (DONE, or the end time for failed / aborted), `dump` (file name) or `dump_error` |
 | `retire` | ISP frame retired | `direct`, `tag`, `seq`, `ok` (every enabled output DONE). A frame abandoned by a reset or a DMA recovery does not retire. |

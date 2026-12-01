@@ -82,6 +82,14 @@ public:
 
     mipirxphy& phy() { return *phy_; }
 
+    // Clock-lane UlpsActiveNot (active low, PPI), read-only observation of the
+    // receiver core output that the delivered macro top leaves unconnected
+    // (net mipirxphy::nc_u_mipi_4_rx_dphy_ns_ulpsactivenotclk, src/top/
+    // mipirxphy.cpp:437). VP integration deviation (D74, OQ10): the macro top
+    // does not export this signal, so silicon has no port for it. Nothing is
+    // driven onto the net; the PHY model is not changed.
+    sc_dt::sc_logic clk_ulps_active_not() const;
+
     // P13. Set before sc_start; true by default. pll_gated(): the PLL core's
     // processes are suspended now.
     bool pll_gating = true;

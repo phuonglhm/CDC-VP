@@ -38,7 +38,10 @@ int g_fail = 0;
 
 Csi2ControllerConfig ctl_cfg(const std::string& which) {
     Csi2ControllerConfig c;
-    if (which == "probe_bad_version") c.ip_version = 0x00010200u;  // MAS revision
+    // IP 1.1.0 (the previous workbook) and a patch-level difference are both
+    // refused: the driver matches 0x0001_0200 exactly (D43).
+    if (which == "probe_bad_version") c.ip_version = 0x00010100u;
+    if (which == "probe_bad_patch") c.ip_version = 0x00010201u;
     if (which == "lanes_max2") c.max_lanes = 2;
     return c;
 }
@@ -96,14 +99,14 @@ struct Tb : sc_core::sc_module {
 
     void up() {
         resetn.write(true);
-        wait(1, SC_US);
+        wait(2, SC_US);  // power-up PHY reset pulse (200 ns) and RST_TAIL (256 sys_clk = 1.024 us) are over (MAS14 B1136)
     }
 
     // ------------------------------------------------------------------ cases
     void probe() {
         up();
         CHECK(fx1_csi2_probe(&dev, &hal) == FX1_CSI2_OK);
-        CHECK(dev.version == 0x00010100u);
+        CHECK(dev.version == 0x00010200u);
         CHECK(dev.max_lanes == 4);
         CHECK(fx1_csi2_phy_start(nullptr, 4, 100) == FX1_CSI2_ESTATE);
     }
@@ -203,7 +206,7 @@ struct Tb : sc_core::sc_module {
         ctl.hw_latch_timestamp();
         uint64_t ns = 0;
         CHECK(fx1_csi2_read_timestamp(&dev, &ns) == FX1_CSI2_OK);
-        CHECK(ns > 5000 && ns < 7000);
+        CHECK(ns > 6000 && ns < 8000);  // up() waits 2 us after the reset release (RST_TAIL)
         uint8_t vc = 0, dt = 0;
         uint16_t data = 0;
         CHECK(fx1_csi2_gsp_pop(&dev, &vc, &dt, &data) == FX1_CSI2_ENODATA);
@@ -219,6 +222,7 @@ struct Tb : sc_core::sc_module {
     void run() {
         const std::map<std::string, std::function<void()>> cases = {
             {"probe", [this] { probe(); }},           {"probe_bad_version", [this] { probe_bad_version(); }},
+            {"probe_bad_patch", [this] { probe_bad_version(); }},
             {"bringup4", [this] { bringup4(); }},     {"lanes_max2", [this] { lanes_max2(); }},
             {"timeouts", [this] { timeouts(); }},     {"irq_ts_gsp", [this] { irq_ts_gsp(); }},
             {"no_sensor", [this] { no_sensor(); }},

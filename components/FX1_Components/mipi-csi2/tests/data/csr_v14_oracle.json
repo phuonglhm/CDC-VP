@@ -1,0 +1,2141 @@
+{
+ "workbook_sha256": "3b219facf866e028e029c32eed101d8fd5c2dc52e24ba8fb123a9702777ae506",
+ "registers": [
+  {
+   "name": "IP_VERSION",
+   "offset": 0,
+   "reset": 66048,
+   "row": 4,
+   "fields": [
+    {
+     "name": "ip_version",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 66048,
+     "row": 5
+    }
+   ]
+  },
+  {
+   "name": "CORE_CONFIG",
+   "offset": 4,
+   "reset": 1,
+   "row": 6,
+   "fields": [
+    {
+     "name": "core_enable",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW",
+     "reset": 1,
+     "row": 7
+    },
+    {
+     "name": "soft_reset",
+     "hi": 1,
+     "lo": 1,
+     "access": "RW",
+     "reset": 0,
+     "row": 8
+    },
+    {
+     "name": "full_reset",
+     "hi": 2,
+     "lo": 2,
+     "access": "WO",
+     "reset": 0,
+     "row": 9
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 10
+    }
+   ]
+  },
+  {
+   "name": "PROTOCOL_CONFIG",
+   "offset": 8,
+   "reset": 3,
+   "row": 11,
+   "fields": [
+    {
+     "name": "active_lanes",
+     "hi": 1,
+     "lo": 0,
+     "access": "RW",
+     "reset": 3,
+     "row": 12
+    },
+    {
+     "name": "Reserved",
+     "hi": 7,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 13
+    },
+    {
+     "name": "max_lanes",
+     "hi": 9,
+     "lo": 8,
+     "access": "RO",
+     "reset": null,
+     "row": 14
+    },
+    {
+     "name": "active_lanes_applied",
+     "hi": 11,
+     "lo": 10,
+     "access": "RO",
+     "reset": 0,
+     "row": 15
+    },
+    {
+     "name": "vc_exposure_map",
+     "hi": 12,
+     "lo": 12,
+     "access": "RW",
+     "reset": 0,
+     "row": 16
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 13,
+     "access": "RO",
+     "reset": 0,
+     "row": 17
+    }
+   ]
+  },
+  {
+   "name": "PHY_CONFIG",
+   "offset": 12,
+   "reset": 120,
+   "row": 18,
+   "fields": [
+    {
+     "name": "phy_enable",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 19
+    },
+    {
+     "name": "dphy_rst_req",
+     "hi": 1,
+     "lo": 1,
+     "access": "WO",
+     "reset": 0,
+     "row": 20
+    },
+    {
+     "name": "cl_enable",
+     "hi": 2,
+     "lo": 2,
+     "access": "RW",
+     "reset": 0,
+     "row": 21
+    },
+    {
+     "name": "dl_enable",
+     "hi": 6,
+     "lo": 3,
+     "access": "RW",
+     "reset": 15,
+     "row": 22
+    },
+    {
+     "name": "forcerxmode",
+     "hi": 10,
+     "lo": 7,
+     "access": "RW",
+     "reset": 0,
+     "row": 23
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 11,
+     "access": "RO",
+     "reset": 0,
+     "row": 24
+    }
+   ]
+  },
+  {
+   "name": "METADATA_DT_CONFIG",
+   "offset": 16,
+   "reset": 18,
+   "row": 25,
+   "fields": [
+    {
+     "name": "metadata_dt",
+     "hi": 5,
+     "lo": 0,
+     "access": "RW",
+     "reset": 18,
+     "row": 26
+    },
+    {
+     "name": "Reserved",
+     "hi": 7,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 27
+    },
+    {
+     "name": "metadata_capture_en",
+     "hi": 8,
+     "lo": 8,
+     "access": "RW",
+     "reset": 0,
+     "row": 28
+    },
+    {
+     "name": "fnum_check_en",
+     "hi": 9,
+     "lo": 9,
+     "access": "RW",
+     "reset": 0,
+     "row": 29
+    },
+    {
+     "name": "emb_extract_en",
+     "hi": 10,
+     "lo": 10,
+     "access": "RW",
+     "reset": 0,
+     "row": 30
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 11,
+     "access": "RO",
+     "reset": 0,
+     "row": 31
+    }
+   ]
+  },
+  {
+   "name": "STREAM_CONFIG",
+   "offset": 20,
+   "reset": 1,
+   "row": 32,
+   "fields": [
+    {
+     "name": "axis_enable",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW",
+     "reset": 1,
+     "row": 33
+    },
+    {
+     "name": "stream_format",
+     "hi": 1,
+     "lo": 1,
+     "access": "RW",
+     "reset": 0,
+     "row": 34
+    },
+    {
+     "name": "stream_follow_dma_drop",
+     "hi": 2,
+     "lo": 2,
+     "access": "RW",
+     "reset": 0,
+     "row": 35
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 36
+    }
+   ]
+  },
+  {
+   "name": "EXPECTED_RESOLUTION",
+   "offset": 24,
+   "reset": 0,
+   "row": 37,
+   "fields": [
+    {
+     "name": "expected_width",
+     "hi": 15,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 38
+    },
+    {
+     "name": "expected_height",
+     "hi": 31,
+     "lo": 16,
+     "access": "RW",
+     "reset": 0,
+     "row": 39
+    }
+   ]
+  },
+  {
+   "name": "CORE_STATUS",
+   "offset": 32,
+   "reset": 0,
+   "row": 40,
+   "fields": [
+    {
+     "name": "reset_in_progress",
+     "hi": 0,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 41
+    },
+    {
+     "name": "line_buffer_full",
+     "hi": 1,
+     "lo": 1,
+     "access": "RO",
+     "reset": 0,
+     "row": 42
+    },
+    {
+     "name": "sp_fifo_not_empty",
+     "hi": 2,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 43
+    },
+    {
+     "name": "sp_fifo_full",
+     "hi": 3,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 44
+    },
+    {
+     "name": "null_blank_seen",
+     "hi": 4,
+     "lo": 4,
+     "access": "RO",
+     "reset": 0,
+     "row": 45
+    },
+    {
+     "name": "active_src",
+     "hi": 5,
+     "lo": 5,
+     "access": "RO",
+     "reset": 0,
+     "row": 46
+    },
+    {
+     "name": "src_switch_pending",
+     "hi": 6,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 47
+    },
+    {
+     "name": "dt_conflict",
+     "hi": 7,
+     "lo": 7,
+     "access": "RO",
+     "reset": 0,
+     "row": 48
+    },
+    {
+     "name": "Reserved",
+     "hi": 11,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 49
+    },
+    {
+     "name": "vc_unsupported_seen",
+     "hi": 12,
+     "lo": 12,
+     "access": "RO",
+     "reset": 0,
+     "row": 50
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 13,
+     "access": "RO",
+     "reset": 0,
+     "row": 51
+    }
+   ]
+  },
+  {
+   "name": "PHY_STATUS",
+   "offset": 36,
+   "reset": 0,
+   "row": 52,
+   "fields": [
+    {
+     "name": "cl_stopstate",
+     "hi": 0,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 53
+    },
+    {
+     "name": "cl_ulps",
+     "hi": 1,
+     "lo": 1,
+     "access": "RO",
+     "reset": 0,
+     "row": 54
+    },
+    {
+     "name": "cl_rxclkactivehs",
+     "hi": 2,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 55
+    },
+    {
+     "name": "cl_ulps_line",
+     "hi": 3,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 56
+    },
+    {
+     "name": "init_done",
+     "hi": 4,
+     "lo": 4,
+     "access": "RO",
+     "reset": 0,
+     "row": 57
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 5,
+     "access": "RO",
+     "reset": 0,
+     "row": 58
+    }
+   ]
+  },
+  {
+   "name": "LANE_STATUS",
+   "offset": 40,
+   "reset": 0,
+   "row": 59,
+   "fields": [
+    {
+     "name": "lane0_stopstate",
+     "hi": 0,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 60
+    },
+    {
+     "name": "lane0_sot_error",
+     "hi": 1,
+     "lo": 1,
+     "access": "RO",
+     "reset": 0,
+     "row": 61
+    },
+    {
+     "name": "lane0_sot_sync_error",
+     "hi": 2,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 62
+    },
+    {
+     "name": "lane0_skewcalhs",
+     "hi": 3,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 63
+    },
+    {
+     "name": "Reserved",
+     "hi": 4,
+     "lo": 4,
+     "access": "RO",
+     "reset": 0,
+     "row": 64
+    },
+    {
+     "name": "Reserved",
+     "hi": 7,
+     "lo": 5,
+     "access": "RO",
+     "reset": 0,
+     "row": 65
+    },
+    {
+     "name": "lane1_stopstate",
+     "hi": 8,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 66
+    },
+    {
+     "name": "lane1_sot_error",
+     "hi": 9,
+     "lo": 9,
+     "access": "RO",
+     "reset": 0,
+     "row": 67
+    },
+    {
+     "name": "lane1_sot_sync_error",
+     "hi": 10,
+     "lo": 10,
+     "access": "RO",
+     "reset": 0,
+     "row": 68
+    },
+    {
+     "name": "lane1_skewcalhs",
+     "hi": 11,
+     "lo": 11,
+     "access": "RO",
+     "reset": 0,
+     "row": 69
+    },
+    {
+     "name": "Reserved",
+     "hi": 12,
+     "lo": 12,
+     "access": "RO",
+     "reset": 0,
+     "row": 70
+    },
+    {
+     "name": "Reserved",
+     "hi": 15,
+     "lo": 13,
+     "access": "RO",
+     "reset": 0,
+     "row": 71
+    },
+    {
+     "name": "lane2_stopstate",
+     "hi": 16,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 72
+    },
+    {
+     "name": "lane2_sot_error",
+     "hi": 17,
+     "lo": 17,
+     "access": "RO",
+     "reset": 0,
+     "row": 73
+    },
+    {
+     "name": "lane2_sot_sync_error",
+     "hi": 18,
+     "lo": 18,
+     "access": "RO",
+     "reset": 0,
+     "row": 74
+    },
+    {
+     "name": "lane2_skewcalhs",
+     "hi": 19,
+     "lo": 19,
+     "access": "RO",
+     "reset": 0,
+     "row": 75
+    },
+    {
+     "name": "Reserved",
+     "hi": 20,
+     "lo": 20,
+     "access": "RO",
+     "reset": 0,
+     "row": 76
+    },
+    {
+     "name": "Reserved",
+     "hi": 23,
+     "lo": 21,
+     "access": "RO",
+     "reset": 0,
+     "row": 77
+    },
+    {
+     "name": "lane3_stopstate",
+     "hi": 24,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 78
+    },
+    {
+     "name": "lane3_sot_error",
+     "hi": 25,
+     "lo": 25,
+     "access": "RO",
+     "reset": 0,
+     "row": 79
+    },
+    {
+     "name": "lane3_sot_sync_error",
+     "hi": 26,
+     "lo": 26,
+     "access": "RO",
+     "reset": 0,
+     "row": 80
+    },
+    {
+     "name": "lane3_skewcalhs",
+     "hi": 27,
+     "lo": 27,
+     "access": "RO",
+     "reset": 0,
+     "row": 81
+    },
+    {
+     "name": "Reserved",
+     "hi": 28,
+     "lo": 28,
+     "access": "RO",
+     "reset": 0,
+     "row": 82
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 29,
+     "access": "RO",
+     "reset": 0,
+     "row": 83
+    }
+   ]
+  },
+  {
+   "name": "PACKET_COUNT",
+   "offset": 44,
+   "reset": 0,
+   "row": 84,
+   "fields": [
+    {
+     "name": "packet_count",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 85
+    }
+   ]
+  },
+  {
+   "name": "FRAME_COUNT",
+   "offset": 48,
+   "reset": 0,
+   "row": 86,
+   "fields": [
+    {
+     "name": "frame_count",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 87
+    }
+   ]
+  },
+  {
+   "name": "BUFFER_STATUS",
+   "offset": 52,
+   "reset": 0,
+   "row": 88,
+   "fields": [
+    {
+     "name": "linebuf_fill",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 89
+    },
+    {
+     "name": "linebuf_overflow",
+     "hi": 16,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 90
+    },
+    {
+     "name": "sp_fifo_overflow",
+     "hi": 17,
+     "lo": 17,
+     "access": "RO",
+     "reset": 0,
+     "row": 91
+    },
+    {
+     "name": "meta_overflow",
+     "hi": 18,
+     "lo": 18,
+     "access": "RO",
+     "reset": 0,
+     "row": 92
+    },
+    {
+     "name": "dma_overflow",
+     "hi": 19,
+     "lo": 19,
+     "access": "RO",
+     "reset": 0,
+     "row": 93
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 20,
+     "access": "RO",
+     "reset": 0,
+     "row": 94
+    }
+   ]
+  },
+  {
+   "name": "LANE_ALIGN_STATUS",
+   "offset": 56,
+   "reset": 0,
+   "row": 95,
+   "fields": [
+    {
+     "name": "lm_fsm_state",
+     "hi": 2,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 96
+    },
+    {
+     "name": "abort_sync_err",
+     "hi": 3,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 97
+    },
+    {
+     "name": "abort_fifo_full",
+     "hi": 4,
+     "lo": 4,
+     "access": "RO",
+     "reset": 0,
+     "row": 98
+    },
+    {
+     "name": "abort_unarmed",
+     "hi": 5,
+     "lo": 5,
+     "access": "RO",
+     "reset": 0,
+     "row": 99
+    },
+    {
+     "name": "deskew_burst_seen",
+     "hi": 6,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 100
+    },
+    {
+     "name": "Reserved",
+     "hi": 7,
+     "lo": 7,
+     "access": "RO",
+     "reset": 0,
+     "row": 101
+    },
+    {
+     "name": "abort_lane_sync_seen",
+     "hi": 11,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 102
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 12,
+     "access": "RO",
+     "reset": 0,
+     "row": 103
+    }
+   ]
+  },
+  {
+   "name": "GLOBAL_IRQ_ENABLE",
+   "offset": 64,
+   "reset": 0,
+   "row": 104,
+   "fields": [
+    {
+     "name": "global_enable",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 105
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 1,
+     "access": "RO",
+     "reset": 0,
+     "row": 106
+    }
+   ]
+  },
+  {
+   "name": "IRQ_STATUS",
+   "offset": 68,
+   "reset": 0,
+   "row": 107,
+   "fields": [
+    {
+     "name": "frame_level_err_vc0",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 108
+    },
+    {
+     "name": "frame_sync_err_vc0",
+     "hi": 1,
+     "lo": 1,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 109
+    },
+    {
+     "name": "frame_level_err_vc1",
+     "hi": 2,
+     "lo": 2,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 110
+    },
+    {
+     "name": "frame_sync_err_vc1",
+     "hi": 3,
+     "lo": 3,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 111
+    },
+    {
+     "name": "crc_error",
+     "hi": 4,
+     "lo": 4,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 112
+    },
+    {
+     "name": "ecc_1bit_error",
+     "hi": 5,
+     "lo": 5,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 113
+    },
+    {
+     "name": "ecc_2bit_error",
+     "hi": 6,
+     "lo": 6,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 114
+    },
+    {
+     "name": "unsupported_dt",
+     "hi": 7,
+     "lo": 7,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 115
+    },
+    {
+     "name": "wc_corruption",
+     "hi": 8,
+     "lo": 8,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 116
+    },
+    {
+     "name": "sot_error",
+     "hi": 9,
+     "lo": 9,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 117
+    },
+    {
+     "name": "sot_sync_error",
+     "hi": 10,
+     "lo": 10,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 118
+    },
+    {
+     "name": "stop_state",
+     "hi": 11,
+     "lo": 11,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 119
+    },
+    {
+     "name": "line_buffer_full",
+     "hi": 12,
+     "lo": 12,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 120
+    },
+    {
+     "name": "buffer_overflow",
+     "hi": 13,
+     "lo": 13,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 121
+    },
+    {
+     "name": "frame_dropped",
+     "hi": 14,
+     "lo": 14,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 122
+    },
+    {
+     "name": "frame_received",
+     "hi": 15,
+     "lo": 15,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 123
+    },
+    {
+     "name": "buf_done_ok",
+     "hi": 16,
+     "lo": 16,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 124
+    },
+    {
+     "name": "buf_done_err",
+     "hi": 17,
+     "lo": 17,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 125
+    },
+    {
+     "name": "axi_write_error",
+     "hi": 18,
+     "lo": 18,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 126
+    },
+    {
+     "name": "lane_align_abort",
+     "hi": 19,
+     "lo": 19,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 127
+    },
+    {
+     "name": "resolution_mismatch",
+     "hi": 20,
+     "lo": 20,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 128
+    },
+    {
+     "name": "err_wc_align",
+     "hi": 21,
+     "lo": 21,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 129
+    },
+    {
+     "name": "fmtbridge_overflow",
+     "hi": 22,
+     "lo": 22,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 130
+    },
+    {
+     "name": "frame_num_seq_err",
+     "hi": 23,
+     "lo": 23,
+     "access": "RW1C",
+     "reset": 0,
+     "row": 131
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 132
+    }
+   ]
+  },
+  {
+   "name": "IRQ_ENABLE",
+   "offset": 72,
+   "reset": 0,
+   "row": 133,
+   "fields": [
+    {
+     "name": "irq_enable_mask",
+     "hi": 23,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 134
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 135
+    }
+   ]
+  },
+  {
+   "name": "ECC_ERROR_COUNT",
+   "offset": 76,
+   "reset": 0,
+   "row": 136,
+   "fields": [
+    {
+     "name": "ecc_1bit_count",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 137
+    },
+    {
+     "name": "ecc_2bit_count",
+     "hi": 31,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 138
+    }
+   ]
+  },
+  {
+   "name": "CRC_ERROR_COUNT",
+   "offset": 80,
+   "reset": 0,
+   "row": 139,
+   "fields": [
+    {
+     "name": "crc_error_count",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 140
+    }
+   ]
+  },
+  {
+   "name": "FRAME_DROP_COUNT",
+   "offset": 84,
+   "reset": 0,
+   "row": 141,
+   "fields": [
+    {
+     "name": "frame_drop_count",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 142
+    }
+   ]
+  },
+  {
+   "name": "LANE_ABORT_COUNT",
+   "offset": 88,
+   "reset": 0,
+   "row": 143,
+   "fields": [
+    {
+     "name": "lane_abort_count",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 144
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 145
+    }
+   ]
+  },
+  {
+   "name": "VC0_IMAGE_INFO1",
+   "offset": 96,
+   "reset": 0,
+   "row": 146,
+   "fields": [
+    {
+     "name": "byte_count",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 147
+    },
+    {
+     "name": "line_count",
+     "hi": 31,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 148
+    }
+   ]
+  },
+  {
+   "name": "VC0_IMAGE_INFO2",
+   "offset": 100,
+   "reset": 0,
+   "row": 149,
+   "fields": [
+    {
+     "name": "data_type",
+     "hi": 5,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 150
+    },
+    {
+     "name": "width_mismatch",
+     "hi": 6,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 151
+    },
+    {
+     "name": "height_mismatch",
+     "hi": 7,
+     "lo": 7,
+     "access": "RO",
+     "reset": 0,
+     "row": 152
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 153
+    }
+   ]
+  },
+  {
+   "name": "VC1_IMAGE_INFO1",
+   "offset": 104,
+   "reset": 0,
+   "row": 154,
+   "fields": [
+    {
+     "name": "byte_count",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 155
+    },
+    {
+     "name": "line_count",
+     "hi": 31,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 156
+    }
+   ]
+  },
+  {
+   "name": "VC1_IMAGE_INFO2",
+   "offset": 108,
+   "reset": 0,
+   "row": 157,
+   "fields": [
+    {
+     "name": "data_type",
+     "hi": 5,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 158
+    },
+    {
+     "name": "width_mismatch",
+     "hi": 6,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 159
+    },
+    {
+     "name": "height_mismatch",
+     "hi": 7,
+     "lo": 7,
+     "access": "RO",
+     "reset": 0,
+     "row": 160
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 161
+    }
+   ]
+  },
+  {
+   "name": "GENERIC_SHORT_PACKET",
+   "offset": 112,
+   "reset": 0,
+   "row": 162,
+   "fields": [
+    {
+     "name": "data_type",
+     "hi": 5,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 163
+    },
+    {
+     "name": "virtual_channel",
+     "hi": 7,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 164
+    },
+    {
+     "name": "data",
+     "hi": 23,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 165
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 166
+    }
+   ]
+  },
+  {
+   "name": "EMBEDDED_DATA_INFO_VC0",
+   "offset": 116,
+   "reset": 0,
+   "row": 167,
+   "fields": [
+    {
+     "name": "embedded_word_count_vc0",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 168
+    },
+    {
+     "name": "embedded_line_count_vc0",
+     "hi": 23,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 169
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 170
+    }
+   ]
+  },
+  {
+   "name": "EMBEDDED_DATA_INFO_VC1",
+   "offset": 120,
+   "reset": 0,
+   "row": 171,
+   "fields": [
+    {
+     "name": "embedded_word_count_vc1",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 172
+    },
+    {
+     "name": "embedded_line_count_vc1",
+     "hi": 23,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 173
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 174
+    }
+   ]
+  },
+  {
+   "name": "METADATA_RECORD_ID",
+   "offset": 124,
+   "reset": 0,
+   "row": 175,
+   "fields": [
+    {
+     "name": "metadata_record_id",
+     "hi": 31,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 176
+    }
+   ]
+  },
+  {
+   "name": "FRAME_ID",
+   "offset": 128,
+   "reset": 0,
+   "row": 177,
+   "fields": [
+    {
+     "name": "frame_id_buf0",
+     "hi": 13,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 178
+    },
+    {
+     "name": "Reserved",
+     "hi": 15,
+     "lo": 14,
+     "access": "RO",
+     "reset": 0,
+     "row": 179
+    },
+    {
+     "name": "frame_id_buf1",
+     "hi": 29,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 180
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 30,
+     "access": "RO",
+     "reset": 0,
+     "row": 181
+    }
+   ]
+  },
+  {
+   "name": "TIMESTAMP_LO",
+   "offset": 132,
+   "reset": 0,
+   "row": 182,
+   "fields": [
+    {
+     "name": "timestamp_lo",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 183
+    }
+   ]
+  },
+  {
+   "name": "TIMESTAMP_HI",
+   "offset": 136,
+   "reset": 0,
+   "row": 184,
+   "fields": [
+    {
+     "name": "timestamp_hi",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 185
+    }
+   ]
+  },
+  {
+   "name": "DMA_CONTROL",
+   "offset": 144,
+   "reset": 16,
+   "row": 186,
+   "fields": [
+    {
+     "name": "dma_enable",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 187
+    },
+    {
+     "name": "dma_start",
+     "hi": 1,
+     "lo": 1,
+     "access": "RW",
+     "reset": 0,
+     "row": 188
+    },
+    {
+     "name": "dma_abort",
+     "hi": 2,
+     "lo": 2,
+     "access": "RW",
+     "reset": 0,
+     "row": 189
+    },
+    {
+     "name": "dma_format",
+     "hi": 3,
+     "lo": 3,
+     "access": "RW",
+     "reset": 0,
+     "row": 190
+    },
+    {
+     "name": "err_frame_policy",
+     "hi": 4,
+     "lo": 4,
+     "access": "RW",
+     "reset": 1,
+     "row": 191
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 5,
+     "access": "RO",
+     "reset": 0,
+     "row": 192
+    }
+   ]
+  },
+  {
+   "name": "DMA_BUFFER0_ADDR",
+   "offset": 148,
+   "reset": 0,
+   "row": 193,
+   "fields": [
+    {
+     "name": "dma_buffer0_addr",
+     "hi": 31,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 194
+    }
+   ]
+  },
+  {
+   "name": "DMA_BUFFER1_ADDR",
+   "offset": 152,
+   "reset": 0,
+   "row": 195,
+   "fields": [
+    {
+     "name": "dma_buffer1_addr",
+     "hi": 31,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 196
+    }
+   ]
+  },
+  {
+   "name": "DMA_BUFFER_SIZE",
+   "offset": 156,
+   "reset": 0,
+   "row": 197,
+   "fields": [
+    {
+     "name": "dma_buffer_size",
+     "hi": 31,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 198
+    }
+   ]
+  },
+  {
+   "name": "DMA_ATTR",
+   "offset": 160,
+   "reset": 4080,
+   "row": 199,
+   "fields": [
+    {
+     "name": "awqos",
+     "hi": 3,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 200
+    },
+    {
+     "name": "max_burst_len",
+     "hi": 11,
+     "lo": 4,
+     "access": "RW",
+     "reset": 255,
+     "row": 201
+    },
+    {
+     "name": "awprot",
+     "hi": 14,
+     "lo": 12,
+     "access": "RW",
+     "reset": 0,
+     "row": 202
+    },
+    {
+     "name": "Reserved",
+     "hi": 15,
+     "lo": 15,
+     "access": "RO",
+     "reset": 0,
+     "row": 203
+    },
+    {
+     "name": "max_outstanding",
+     "hi": 22,
+     "lo": 16,
+     "access": "RO",
+     "reset": null,
+     "row": 204
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 23,
+     "access": "RO",
+     "reset": 0,
+     "row": 205
+    }
+   ]
+  },
+  {
+   "name": "DMA_STATUS",
+   "offset": 164,
+   "reset": 0,
+   "row": 206,
+   "fields": [
+    {
+     "name": "dma_busy",
+     "hi": 0,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 207
+    },
+    {
+     "name": "active_buffer",
+     "hi": 1,
+     "lo": 1,
+     "access": "RO",
+     "reset": 0,
+     "row": 208
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 209
+    }
+   ]
+  },
+  {
+   "name": "LINE_PITCH",
+   "offset": 168,
+   "reset": 0,
+   "row": 210,
+   "fields": [
+    {
+     "name": "bytes_per_line",
+     "hi": 15,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 211
+    },
+    {
+     "name": "line_padding",
+     "hi": 23,
+     "lo": 16,
+     "access": "RW",
+     "reset": 0,
+     "row": 212
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 24,
+     "access": "RO",
+     "reset": 0,
+     "row": 213
+    }
+   ]
+  },
+  {
+   "name": "BUFFER_OWNERSHIP",
+   "offset": 172,
+   "reset": 0,
+   "row": 214,
+   "fields": [
+    {
+     "name": "buf0_state",
+     "hi": 1,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 215
+    },
+    {
+     "name": "buf1_state",
+     "hi": 3,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 216
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 4,
+     "access": "RO",
+     "reset": 0,
+     "row": 217
+    }
+   ]
+  },
+  {
+   "name": "BUFFER_RELEASE",
+   "offset": 176,
+   "reset": 0,
+   "row": 218,
+   "fields": [
+    {
+     "name": "release_buf0",
+     "hi": 0,
+     "lo": 0,
+     "access": "WO",
+     "reset": 0,
+     "row": 219
+    },
+    {
+     "name": "release_buf1",
+     "hi": 1,
+     "lo": 1,
+     "access": "WO",
+     "reset": 0,
+     "row": 220
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 2,
+     "access": "RO",
+     "reset": 0,
+     "row": 221
+    }
+   ]
+  },
+  {
+   "name": "BUFFER_ERROR_INFO",
+   "offset": 180,
+   "reset": 0,
+   "row": 222,
+   "fields": [
+    {
+     "name": "buf0_last_valid_line",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 223
+    },
+    {
+     "name": "buf1_last_valid_line",
+     "hi": 31,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 224
+    }
+   ]
+  },
+  {
+   "name": "META_AREA_SIZE",
+   "offset": 184,
+   "reset": 0,
+   "row": 225,
+   "fields": [
+    {
+     "name": "meta_area_size",
+     "hi": 31,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 226
+    }
+   ]
+  },
+  {
+   "name": "TPG_CONTROL",
+   "offset": 192,
+   "reset": 0,
+   "row": 227,
+   "fields": [
+    {
+     "name": "tpg_enable",
+     "hi": 0,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 228
+    },
+    {
+     "name": "tpg_pattern",
+     "hi": 1,
+     "lo": 1,
+     "access": "RW",
+     "reset": 0,
+     "row": 229
+    },
+    {
+     "name": "tpg_dual_vc_en",
+     "hi": 2,
+     "lo": 2,
+     "access": "RW",
+     "reset": 0,
+     "row": 230
+    },
+    {
+     "name": "tpg_pixel_format",
+     "hi": 3,
+     "lo": 3,
+     "access": "RW",
+     "reset": 0,
+     "row": 231
+    },
+    {
+     "name": "tpg_cfa_order",
+     "hi": 5,
+     "lo": 4,
+     "access": "RW",
+     "reset": 0,
+     "row": 232
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 6,
+     "access": "RO",
+     "reset": 0,
+     "row": 233
+    }
+   ]
+  },
+  {
+   "name": "ERROR_CAPTURE",
+   "offset": 196,
+   "reset": 0,
+   "row": 234,
+   "fields": [
+    {
+     "name": "fault_line_number",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 235
+    },
+    {
+     "name": "fault_frame_id",
+     "hi": 29,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 236
+    },
+    {
+     "name": "fault_vc",
+     "hi": 31,
+     "lo": 30,
+     "access": "RO",
+     "reset": 0,
+     "row": 237
+    }
+   ]
+  },
+  {
+   "name": "AXI_FAULT_TRACE",
+   "offset": 200,
+   "reset": 0,
+   "row": 238,
+   "fields": [
+    {
+     "name": "awid",
+     "hi": 7,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 239
+    },
+    {
+     "name": "resp",
+     "hi": 9,
+     "lo": 8,
+     "access": "RO",
+     "reset": 0,
+     "row": 240
+    },
+    {
+     "name": "Reserved",
+     "hi": 31,
+     "lo": 10,
+     "access": "RO",
+     "reset": 0,
+     "row": 241
+    }
+   ]
+  },
+  {
+   "name": "AXI_FAULT_ADDR",
+   "offset": 204,
+   "reset": 0,
+   "row": 242,
+   "fields": [
+    {
+     "name": "fault_awaddr",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 243
+    }
+   ]
+  },
+  {
+   "name": "AXI_ERROR_COUNT",
+   "offset": 208,
+   "reset": 0,
+   "row": 244,
+   "fields": [
+    {
+     "name": "bresp_slverr_count",
+     "hi": 15,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 245
+    },
+    {
+     "name": "bresp_decerr_count",
+     "hi": 31,
+     "lo": 16,
+     "access": "RO",
+     "reset": 0,
+     "row": 246
+    }
+   ]
+  },
+  {
+   "name": "TPG_RESOLUTION",
+   "offset": 212,
+   "reset": 0,
+   "row": 247,
+   "fields": [
+    {
+     "name": "tpg_width",
+     "hi": 15,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 248
+    },
+    {
+     "name": "tpg_height",
+     "hi": 31,
+     "lo": 16,
+     "access": "RW",
+     "reset": 0,
+     "row": 249
+    }
+   ]
+  },
+  {
+   "name": "TPG_BLANKING",
+   "offset": 216,
+   "reset": 0,
+   "row": 250,
+   "fields": [
+    {
+     "name": "tpg_hblank",
+     "hi": 15,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 251
+    },
+    {
+     "name": "tpg_vblank",
+     "hi": 31,
+     "lo": 16,
+     "access": "RW",
+     "reset": 0,
+     "row": 252
+    }
+   ]
+  },
+  {
+   "name": "EMB_EXTRACT_CFG0",
+   "offset": 224,
+   "reset": 0,
+   "row": 253,
+   "fields": [
+    {
+     "name": "len",
+     "hi": 2,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 254
+    },
+    {
+     "name": "Reserved",
+     "hi": 7,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 255
+    },
+    {
+     "name": "byte_offset",
+     "hi": 23,
+     "lo": 8,
+     "access": "RW",
+     "reset": 0,
+     "row": 256
+    },
+    {
+     "name": "line_idx",
+     "hi": 31,
+     "lo": 24,
+     "access": "RW",
+     "reset": 0,
+     "row": 257
+    }
+   ]
+  },
+  {
+   "name": "EMB_EXTRACT_CFG1",
+   "offset": 228,
+   "reset": 0,
+   "row": 258,
+   "fields": [
+    {
+     "name": "len",
+     "hi": 2,
+     "lo": 0,
+     "access": "RW",
+     "reset": 0,
+     "row": 259
+    },
+    {
+     "name": "Reserved",
+     "hi": 7,
+     "lo": 3,
+     "access": "RO",
+     "reset": 0,
+     "row": 260
+    },
+    {
+     "name": "byte_offset",
+     "hi": 23,
+     "lo": 8,
+     "access": "RW",
+     "reset": 0,
+     "row": 261
+    },
+    {
+     "name": "line_idx",
+     "hi": 31,
+     "lo": 24,
+     "access": "RW",
+     "reset": 0,
+     "row": 262
+    }
+   ]
+  },
+  {
+   "name": "EMB_EXTRACT_VC0_VAL0",
+   "offset": 232,
+   "reset": 0,
+   "row": 263,
+   "fields": [
+    {
+     "name": "value",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 264
+    }
+   ]
+  },
+  {
+   "name": "EMB_EXTRACT_VC0_VAL1",
+   "offset": 236,
+   "reset": 0,
+   "row": 265,
+   "fields": [
+    {
+     "name": "value",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 266
+    }
+   ]
+  },
+  {
+   "name": "EMB_EXTRACT_VC1_VAL0",
+   "offset": 240,
+   "reset": 0,
+   "row": 267,
+   "fields": [
+    {
+     "name": "value",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 268
+    }
+   ]
+  },
+  {
+   "name": "EMB_EXTRACT_VC1_VAL1",
+   "offset": 244,
+   "reset": 0,
+   "row": 269,
+   "fields": [
+    {
+     "name": "value",
+     "hi": 31,
+     "lo": 0,
+     "access": "RO",
+     "reset": 0,
+     "row": 270
+    }
+   ]
+  }
+ ]
+}

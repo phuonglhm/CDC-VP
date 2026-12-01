@@ -569,13 +569,14 @@ void pa_routing() {
         feed(pa2, bfm::long_packet(0, bfm::DT_EMBEDDED, payload), r2, cfg);  // capture disabled
         CHECK(r2.err(PaError::UnsupportedDt) == 1 && r2.beats.empty());
     }
-    // VC1 in the linear profile: dropped, no error, ECC and packet count apply.
+    // VC2 (unsupported; VC0 and VC1 are supported, MAS14 Block 3): dropped, no
+    // error, ECC and packet count apply.
     {
         PacketAnalyzer pa;
         PaRecorder r;
-        feed(pa, fs(1), r, cfg);
-        feed(pa, bfm::long_packet(1, bfm::DT_RAW10, payload), r, cfg);
-        feed(pa, fe(1), r, cfg);
+        feed(pa, fs(2), r, cfg);
+        feed(pa, bfm::long_packet(2, bfm::DT_RAW10, payload), r, cfg);
+        feed(pa, fe(2), r, cfg);
         CHECK(r.total_errors() == 0 && r.vc_unsup == 3 && r.beats.empty() && r.done == 1 && r.fs == 0);
     }
     // Generic short packets 0x08-0x0F to the FIFO; LS/LE and reserved 0x04 ignored.
@@ -602,6 +603,27 @@ void pa_frames() {
         CHECK(r.err(PaError::FrameSync) == 2);
         feed(pa, bfm::long_packet(0, bfm::DT_RAW10, payload), r);
         CHECK(r.err(PaError::FrameSync) == 3 && r.beats.empty() && r.done == 1);
+    }
+    // Migration D06 (B0443, B0469, CSR14 IRQ bits 1/3): every long packet on a
+    // supported channel with no frame open raises err_frame_sync, also Null,
+    // Blanking and an unsupported Data Type (which also raises unsupported_dt);
+    // nothing is forwarded. VC2 (unsupported channel) raises nothing.
+    {
+        PacketAnalyzer pa;
+        PaRecorder r;
+        PaConfig c;
+        c.supported_vc_mask = 0x3;
+        feed(pa, bfm::long_packet(0, bfm::DT_NULL, payload), r, c);
+        feed(pa, bfm::long_packet(1, bfm::DT_BLANKING, payload), r, c);
+        feed(pa, bfm::long_packet(0, 0x24, payload), r, c);
+        CHECK(r.err(PaError::FrameSync) == 3 && r.err(PaError::UnsupportedDt) == 1 && r.beats.empty());
+        CHECK(r.error_vc.size() >= 2 && r.error_vc[1] == 1);
+        feed(pa, bfm::long_packet(2, bfm::DT_RAW10, payload), r, c);
+        CHECK(r.err(PaError::FrameSync) == 3);
+        // Inside a frame, Null / Blanking raise nothing.
+        feed(pa, fs(), r, c);
+        feed(pa, bfm::long_packet(0, bfm::DT_NULL, payload), r, c);
+        CHECK(r.err(PaError::FrameSync) == 3 && r.null_blank >= 1);
     }
     // Abort marker: lane-abort error, open frame marked, frame-level at FE.
     {
@@ -833,7 +855,7 @@ void pa_rx_observer() {
         PaRecorder r;
         RxRecorder o;
         pa.set_rx_observer(&o);
-        feed(pa, bfm::long_packet(1, bfm::DT_RAW12, l12), r);
+        feed(pa, bfm::long_packet(2, bfm::DT_RAW12, l12), r);
         CHECK(r.vc_unsup == 1 && r.beats.empty() && o.b(RxPacketClass::UnsupportedVc) == 12 && o.ends == 1);
     }
     // The observer changes nothing: same events with and without it.

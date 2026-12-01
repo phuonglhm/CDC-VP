@@ -605,7 +605,7 @@ if run make -s -C "${pkg}/sw/bootloader/sources/${version}" TOOLDIR="${tooldir}"
     run python3 "${test}/check_bw_report.py" same-run "${r}/uart.log" "${bwoff}/uart.log" "${r}/console.log" \
         "${bwoff}/console.log" > "${tmp}/camera_bw_same_run.log" 2>&1 \
         && [[ ${rc_off} -eq 0 ]] && grep -q "same-run PASS" "${tmp}/camera_bw_same_run.log" \
-        && pass "on / off: --bw-marker alone gives the same UART log and verdict line ($(grep -o 'PASS at [0-9]* ps' "${bwoff}/console.log" | head -n 1))" \
+        && pass "on / off: --bw-marker alone gives the same UART log and verdict line ($(grep -o -E 'PASS at [0-9]+ [munpf]?s' "${bwoff}/console.log" | head -n 1))" \
         || { cat "${tmp}/camera_bw_same_run.log"; tail -n 20 "${bwoff}/console.log"; bad "on / off run differs or failed (exit ${rc_off})"; }
     golden="${pkg}/sw/bootloader/sources/${version}/camera_isp/camera_isp_golden.h"
     run python3 "${test}/bw_report.py" selftest "${r}/bw.jsonl" --dump-dir "${r}/nv12" --golden "${golden}" \

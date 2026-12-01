@@ -191,18 +191,36 @@ struct camera : sc_core::sc_module {
         fx1::csi2::CcsSensorConfig c;
         c.i2c_addr = kSensorI2cAddr;
         c.raw_file = o.camera_raw;
-        c.continuous_clock = false;  // P16: clock lane in LP-11 between frames (host cost of the PHY)
+        // P16: by default the clock lane returns to LP-11 between frames (host
+        // cost of the PHY), a labelled deviation; --camera-clock continuous is
+        // the MAS14 profile (V5.4).
+        c.continuous_clock = o.camera_continuous_clock;
         for (const auto& f : o.camera_faults)
             c.faults.push_back({f.frame,
                                 f.no_fe ? fx1::csi2::CcsSensorFault::Kind::no_fe : fx1::csi2::CcsSensorFault::Kind::crc,
                                 f.line});
         return c;
     }
+    // Build parameters of the CSI-2 RX on fx1_soc. MAX_OUTSTANDING =
+    // FX1_CSI2_MAX_OUTSTANDING (1; migration D62, approved 30/11/2026,
+    // plan/CSI2_V14_D62_REVIEW_DECISION_20261130.md): this platform has one AXI
+    // port into DDR with one AxQOS for every master and a CPU that fetches from
+    // DDR; with 8 outstanding bursts a 4K TPG capture starved the CPU long
+    // enough to lose UART RX bytes (V3 selected CI: freertos_cli_camera_
+    // nv12_fault / mixed_crc). It limits the CSI DMA (RAW and metadata writes)
+    // only, not the ISP ODMA. The component default (8) and its multi-
+    // outstanding tests are unchanged; DMA_ATTR.max_outstanding reads 1 here.
+    static fx1::csi2::Csi2ControllerConfig csi_config()
+    {
+        fx1::csi2::Csi2ControllerConfig c;
+        c.max_outstanding = FX1_CSI2_MAX_OUTSTANDING;
+        return c;
+    }
     camera(sc_core::sc_module_name name, fx1::ExclusiveMonitor& monitor, const fx1_soc_options& o)
         : sc_module(name)
         , dma_guard("mipi_dma_guard", monitor, kMasterMipiDma)
         , phy("dphy_rx")
-        , ctl("csi2_rx", phy)
+        , ctl("csi2_rx", phy, csi_config())
         , tx("sensor_tx", phy.clkp, phy.clkn, phy.dp, phy.dn)
         , sensor("sensor", tx, sensor_config(o))
     {
@@ -410,7 +428,15 @@ struct fx1_soc_top::impl : sc_core::sc_module {
                 if (c) c->add_window(w.lo, w.hi);
             }
             if (bw) {
-                if (traffic_mipi_dma) traffic_mipi_dma->set_event_sink(bw.get(), 0);
+                if (traffic_mipi_dma) {
+                    traffic_mipi_dma->set_event_sink(bw.get(), 0);
+#ifdef FX1_SOC_HAS_CAMERA
+                    traffic_mipi_dma->set_id_of([](const tlm::tlm_generic_payload& t) {
+                        const auto* e = t.get_extension<fx1::csi2::Csi2AxiExtension>();
+                        return e ? int(e->awid) : -1;
+                    });
+#endif
+                }
                 traffic_isp_idma->set_event_sink(bw.get(), 1);
                 traffic_isp_odma->set_event_sink(bw.get(), 2);
             }
@@ -899,7 +925,10 @@ std::string fx1_soc_top::camera_banner() const
         out << "CSI-2 RX at 0x" << std::hex << FX1_MIPI_CSR_BASE << std::dec << " (IRQ " << FX1_IRQ_MIPI
             << ", DMA via MIPI_DMA), CCS sensor at I2C0 address 0x" << std::hex << kSensorI2cAddr << std::dec
             << ", frames from "
-            << (impl_->options.camera_raw.empty() ? std::string("the built-in pattern") : impl_->options.camera_raw);
+            << (impl_->options.camera_raw.empty() ? std::string("the built-in pattern") : impl_->options.camera_raw)
+            << ", clock lane "
+            << (impl_->options.camera_continuous_clock ? "continuous (MAS14)"
+                                                       : "non-continuous (VP deviation P16)");
         return out.str();
     }
 #endif

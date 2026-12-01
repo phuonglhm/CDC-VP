@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Console report of an fx1_soc --bw-report run (plan CSI_ISP_BW3, schema fx1-bw/1).
+"""Console report of an fx1_soc --bw-report run (plan CSI_ISP_BW3, schema fx1-bw/2, fx1-bw/1 read).
 
   bw_report.py REPORT [--uart-log LOG] [--dump-dir DIR] [--golden camera_isp_golden.h]
                [--workload KEY=VALUE ...] [--frames]
@@ -46,6 +46,9 @@ sys.dont_write_bytecode = True
 import check_bw_report  # noqa: E402  (same directory)
 
 MASTERS = ("MIPI_DMA", "ISP_IDMA", "ISP_ODMA")
+# MIPI_DMA write roles by AXI ID (IP 1.2.0, fx1-bw/2): RAW image data and the
+# hardware metadata record (embedded payload of the metadata area included).
+ROLES = (("RAW (AXI ID 0/1)", (0, 1)), ("META (AXI ID 2/3)", (2, 3)))
 DT_BITS = {0x2B: 10, 0x2C: 12}
 
 
@@ -105,6 +108,9 @@ def analyse(run):
         elif t == "axis_capture":
             cap(e["seq"])["axis"] = e
         elif t == "rx_frame" and e["seq"]:
+            if "rx" in cap(e["seq"]):  # never overwrite one channel with the other (V7.2)
+                raise SystemExit(f"bw_report: seq {e['seq']} has more than one rx_frame (dual-VC capture): "
+                                 f"not supported by this report (linear FX1)")
             cap(e["seq"])["rx"] = e
         elif t == "isp_admit":
             cap(e["seq"])["admit"] = e
@@ -125,6 +131,8 @@ def analyse(run):
             d = dma.setdefault((e["m"], e["id"]), {"m": e["m"]})
             if e["ph"] == "issue":
                 d.update(w=e["w"], n=e["n"], t_issue=e["t"])
+                if "axid" in e:  # fx1-bw/2: MIPI_DMA AXI ID {stream, buffer}
+                    d["axid"] = e["axid"]
             else:
                 d.update(t_resp=e["t"], ok=e["ok"])
     windows = [e for e in ev if e["ev"] == "axis_window"]
@@ -312,6 +320,11 @@ def report(path, uart=None, dump=None, golden=None, wl_args=(), frames=False):
             r = sum(d["n"] for d in a["dma"] if d["m"] == m and not d.get("w") and lo <= d.get("t_issue", -1) <= t_end)
             wr = sum(d["n"] for d in a["dma"] if d["m"] == m and d.get("w") and lo <= d.get("t_issue", -1) <= t_end)
             drows.append([m, r, wr, f"{(r + wr) / max(len(sset), 1):.0f}"])
+            for role, ids in ROLES if m == "MIPI_DMA" else ():  # parts of the row above (fx1-bw/2)
+                rw = sum(d["n"] for d in a["dma"] if d["m"] == m and d.get("w") and d.get("axid") in ids
+                         and lo <= d.get("t_issue", -1) <= t_end)
+                if any(d["m"] == m and "axid" in d for d in a["dma"]):
+                    drows.append([f"  of which {role}", 0, rw, f"{rw / max(len(sset), 1):.0f}"])
         drows.append(["CPU staging / SYS_DMA", "N/A", "N/A", "N/A"])
         out.append("")
         out.append(table("CAMERA DMA DDR TRAFFIC OF THE SET (issued from the first FS to the last response)",
@@ -382,6 +395,11 @@ def report(path, uart=None, dump=None, golden=None, wl_args=(), frames=False):
             tot_r, tot_w = tot_r + r, tot_w + wr
             ng = max(len(good_done), 1)
             drows.append([m, rate(r / dt / 1e6), rate(wr / dt / 1e6), rate((r + wr) / dt / 1e6), mb((r + wr) / ng)])
+            for role, ids in ROLES if m == "MIPI_DMA" else ():  # parts of the row above, not added to the total
+                rw = sum(d["n"] for d in a["dma"] if d["m"] == m and d.get("w") and d.get("axid") in ids
+                         and t0 <= d.get("t_issue", -1) < t1)
+                if any(d["m"] == m and "axid" in d for d in a["dma"]):
+                    drows.append([f"  of which {role}", rate(0), rate(rw / dt / 1e6), rate(rw / dt / 1e6), mb(rw / ng)])
         drows.append(["CPU staging", "N/A", "N/A", "N/A", "N/A"])
         drows.append(["SYS_DMA", "N/A", "N/A", "N/A", "N/A"])
         drows.append(["Camera DMA total", rate(tot_r / dt / 1e6), rate(tot_w / dt / 1e6), rate((tot_r + tot_w) / dt / 1e6),

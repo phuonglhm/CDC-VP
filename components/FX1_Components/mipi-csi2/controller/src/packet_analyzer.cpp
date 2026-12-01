@@ -115,18 +115,25 @@ void PacketAnalyzer::header(const MergedWord& w, const PaConfig& cfg, PaEvents& 
     } else {
         ev.pa_error(PaError::UnsupportedDt, vc_, c.line_count);
     }
-    if (image_ || embedded_) {
-        if (!c.frame_active) {
-            ev.pa_error(PaError::FrameSync, vc_, c.line_count);  // long packet with no frame open: not forwarded
-        } else {
-            forward_ = true;
-        }
-    }
-    // C38: the first image line of the frame is marked on the first payload
-    // beat actually delivered; an image packet without payload (WC = 0) does
-    // not consume it.
-    // The line count of the channel advances with that beat too (C38).
+    // A long packet on a supported channel with no frame open raises
+    // err_frame_sync whatever its Data Type (B0443, B0469, CSR14 IRQ bits 1/3:
+    // "a long packet"; migration D06, owner query OQ5); only image and
+    // embedded packets inside a frame are forwarded.
+    if (supported_ && !c.frame_active) ev.pa_error(PaError::FrameSync, vc_, c.line_count);
+    else if (image_ || embedded_) forward_ = true;
+    // The first image line of the frame is marked on its first payload beat;
+    // the line count advances with that beat (a WC = 0 packet: below, D11).
     sof_pending_ = image_ && forward_ && !c.first_image_seen;
+    // D11 (MAS14 Table 6-16: first_image_seen set by "the first image long
+    // packet after a Frame Start", line_count "updated by every image long
+    // packet"): an image packet with WC = 0 counts as a line and consumes
+    // first_image_seen, a sensor protocol violation whose frame then carries
+    // no bp_sof. Supersedes C38.
+    if (image_ && forward_ && remaining_ == 0) {
+        c.first_image_seen = true;
+        ++c.line_count;
+        sof_pending_ = false;
+    }
     if (rx_obs_) {
         const RxPacketClass cls = !supported_ ? RxPacketClass::UnsupportedVc
                                   : embedded_ ? RxPacketClass::Embedded

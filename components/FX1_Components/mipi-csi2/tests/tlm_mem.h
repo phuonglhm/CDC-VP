@@ -42,8 +42,13 @@ struct TlmMem : sc_core::sc_module {
         const uint64_t a = p.get_address();
         if (st == tlm::TLM_OK_RESPONSE && (a < base || a + p.get_data_length() > base + mem.size()))
             st = tlm::TLM_ADDRESS_ERROR_RESPONSE;
-        if (st == tlm::TLM_OK_RESPONSE && p.is_write())
-            std::copy(p.get_data_ptr(), p.get_data_ptr() + p.get_data_length(), mem.begin() + (a - base));
+        if (st == tlm::TLM_OK_RESPONSE && p.is_write()) {
+            // WSTRB: byte enables, when given, select the bytes written.
+            const unsigned char* be = p.get_byte_enable_ptr();
+            const unsigned bel = p.get_byte_enable_length();
+            for (unsigned i = 0; i < p.get_data_length(); ++i)
+                if (!be || be[i % bel] == TLM_BYTE_ENABLED) mem[a - base + i] = p.get_data_ptr()[i];
+        }
         Write w{a, p.get_data_length(), 0, 0, 0xFF, t0, sc_core::sc_time_stamp()};
         if (auto* e = p.get_extension<fx1::csi2::Csi2AxiExtension>()) {
             w.awid = e->awid;

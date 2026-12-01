@@ -38,7 +38,7 @@
 #define BPL 40u              /* RAW10 packed: 5 bytes per 4 pixels */
 #define STRIDE 48u
 #define BUF0 FX1_FW_RAW_BUF_BASE
-#define BUF1 (FX1_FW_RAW_BUF_BASE + 0x1000u)
+#define BUF1 (FX1_FW_RAW_BUF_BASE + 0x4000u) /* one buffer spans 2 x (R + M) = 0x2100 (IP 1.2.0) */
 
 static uint32_t csi_rd(void* ctx, uint32_t off)
 {
@@ -133,7 +133,14 @@ int main(void)
     /* C: TPG frame -> DMA (MIPI_DMA) -> DDR, csi2_irq on source 7 */
     for (uint32_t i = 0; i < 0x2000u; i += 4u) fx1_write32(BUF0 + i, 0xA5A5A5A5u);
     fx1_dma_prepare((const volatile void*)BUF0, 0x2000u, FX1_DMA_FROM_DEVICE);
-    fx1_csi2_dma_cfg cfg = {{BUF0, BUF1}, 0x1000u, BPL, STRIDE - BPL, 255u, 0u, 0u, 0u, 0u, 1u};
+    fx1_csi2_dma_cfg cfg = {.base = {BUF0, BUF1},
+                            .size = 0x1000u,
+                            .meta_area_size = FX1_CSI2_META_AREA_MIN,
+                            .bytes_per_line = BPL,
+                            .line_padding = STRIDE - BPL,
+                            .max_burst_len = 255u,
+                            .raw16 = 0u,
+                            .release_on_error = 1u};
     fx1_check(fx1_csi2_stream_config(&dev, 0, 0) == FX1_CSI2_OK, 0x30, "C: stream path off");
     fx1_check(fx1_csi2_dma_config(&dev, &cfg) == FX1_CSI2_OK, 0x31, "C: DMA configured");
     fx1_check(fx1_csi2_dma_start(&dev) == FX1_CSI2_OK, 0x32, "C: DMA started");

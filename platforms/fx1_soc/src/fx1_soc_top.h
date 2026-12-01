@@ -70,6 +70,11 @@ struct fx1_soc_options {
     };
     std::vector<camera_fault> camera_faults;
     int camera_frame_id_preset = -1;
+    // --camera-clock continuous|noncontinuous (V5.4, migration T-profiles): the
+    // sensor's clock lane. noncontinuous (default) returns it to LP-11 between
+    // frames, a labelled deviation from MAS14 (P16, host cost of the PHY);
+    // continuous keeps the HS clock running (MAS14, the pilot profile).
+    bool camera_continuous_clock = false;
     std::uint64_t csi_dma_fault_nth = 0;
     // Ethernet MAC (always present): what the PHY's line side meets,
     // "loopback" (default), "partner" (echo station) or "none" (link down).

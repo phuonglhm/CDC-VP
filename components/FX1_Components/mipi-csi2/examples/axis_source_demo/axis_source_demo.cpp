@@ -177,16 +177,18 @@ struct Demo : sc_core::sc_module {
     uint32_t rd(uint32_t off) { return xfer(tlm::TLM_READ_COMMAND, off, 0); }
     void wr(uint32_t off, uint32_t v) { xfer(tlm::TLM_WRITE_COMMAND, off, v); }
 
-    // Stream on, RAW16 (baseline STREAM_CONFIG reset 0x3 = enabled, packed).
+    // Stream on, RAW16 (STREAM_CONFIG reset 0x1 = enabled, packed; CSR14
+    // stream_format: 0 = packed, 1 = RAW16).
     // stream_format may change only while the stream is disabled, and a single
     // write that disables the stream and changes the format still counts as a
     // change while enabled: disable first with the format unchanged, then set
     // the format, then enable. This is what fx1_csi2_stream_config(dev, 0, 0)
     // followed by fx1_csi2_stream_config(dev, 1, 1) writes.
     void stream_raw16() {
-        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);  // 0x2: disabled, still packed
-        wr(FX1_CSI2_STREAM_CONFIG, 0);                                         // 0x0: RAW16, disabled
-        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK);   // 0x1: RAW16, enabled
+        wr(FX1_CSI2_STREAM_CONFIG, 0);                                        // 0x0: disabled, still packed
+        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);  // 0x2: RAW16, disabled
+        wr(FX1_CSI2_STREAM_CONFIG,
+           FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK | FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);  // 0x3: RAW16, enabled
     }
 
     // Wait until n beats were accepted, bounded.
@@ -337,6 +339,13 @@ struct Demo : sc_core::sc_module {
         std::printf("tpg_abort: %zu pixel beats, then KEEP=0x00 LAST=1 TUSER=0b10\n", n - 1);
     }
 
+    // The two beats before index `end` are the null abort beats of the sensor
+    // path, on TID 0 then TID 1 (D59).
+    bool ends_with_aborts(size_t end) const {
+        return end >= 2 && is_null_abort(sink.accepted[end - 2]) && sink.accepted[end - 2].tid == 0 &&
+               is_null_abort(sink.accepted[end - 1]) && sink.accepted[end - 1].tid == 1;
+    }
+
     void s_bfm_tail() {
         bring_up(2);
         bfm_frame(1);
@@ -351,16 +360,18 @@ struct Demo : sc_core::sc_module {
         const size_t first = sink.accepted.size();
         bfm_frame(2);
         const auto exp = load_expected("bfm_raw12_34x8");
+        // IP 1.2.0 (MAS14 Figure 642, D59): the sensor path aborts every
+        // exposure, one null beat on TID 0 then one on TID 1 (no line open).
         size_t aborts = 0;
         for (size_t i = 0; i < first; ++i) aborts += is_null_abort(sink.accepted[i]);
-        if (aborts != 1) fail("frame 1: expected exactly one null abort beat");
-        if (first < 1 || !is_null_abort(sink.accepted[first - 1])) fail("frame 1 must end with the abort beat");
-        for (size_t i = 0; i + 1 < first && i < exp.size(); ++i)
+        if (aborts != 2) fail("frame 1: expected exactly two null abort beats (TID 0, TID 1)");
+        if (first < 2 || !ends_with_aborts(first)) fail("frame 1 must end with the abort beats on TID 0 then TID 1");
+        for (size_t i = 0; i + 2 < first && i < exp.size(); ++i)
             if (!same(sink.accepted[i], exp[i])) fail("frame 1: a beat before the abort differs");
-        if (first - 1 > 4 * 9) fail("frame 1: beats after the corrupted line 3");
+        if (first - 2 > 4 * 9) fail("frame 1: beats after the corrupted line 3");
         check_payload("bfm_raw12_34x8", first);  // frame 2 whole
-        std::printf("bfm_crc: frame 1 %zu pixel beats then the abort beat; frame 2 whole (%zu beats)\n", first - 1,
-                    sink.accepted.size() - first);
+        std::printf("bfm_crc: frame 1 %zu pixel beats then the abort beats (TID 0, TID 1); frame 2 whole (%zu beats)\n",
+                    first - 2, sink.accepted.size() - first);
     }
 
     // A CRC error on the last line is known only after the whole payload has
@@ -374,13 +385,14 @@ struct Demo : sc_core::sc_module {
         const size_t first = sink.accepted.size();
         bfm_frame(2);
         const auto exp = load_expected("bfm_raw12_34x8");
-        if (first != exp.size() + 1) fail("frame 1: expected the whole payload, then one abort beat");
-        for (size_t i = 0; i < exp.size(); ++i)
+        if (first != exp.size() + 2) fail("frame 1: expected the whole payload, then the two abort beats");
+        for (size_t i = 0; i < exp.size() && i < first; ++i)
             if (!same(sink.accepted[i], exp[i])) fail("frame 1: a payload beat differs");
-        if (!is_null_abort(sink.accepted[first - 1])) fail("frame 1 must end with the abort beat");
+        if (!ends_with_aborts(first)) fail("frame 1 must end with the abort beats on TID 0 then TID 1");
         check_payload("bfm_raw12_34x8", first);  // frame 2 whole
-        std::printf("bfm_crc_last: frame 1 %zu payload beats (complete), then the abort beat; frame 2 whole (%zu beats)\n",
-                    first - 1, sink.accepted.size() - first);
+        std::printf("bfm_crc_last: frame 1 %zu payload beats (complete), then the abort beats (TID 0, TID 1); frame 2 "
+                    "whole (%zu beats)\n",
+                    first - 2, sink.accepted.size() - first);
     }
 
     void s_bfm_wc() {

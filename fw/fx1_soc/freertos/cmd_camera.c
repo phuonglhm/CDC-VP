@@ -67,8 +67,21 @@
 #include "rtos_bsp.h"
 
 /* DDR layout, clear of the `isp` commands' buffers (first 16 MiB of the RAW
- * and YUV regions): sizes for frames up to 3840x2160. */
-#define CAM_SIDE(i) (FX1_FW_RAW_BUF_BASE + 0x1000000u + (i) * 0x1000000u)  /* 2 x 16 MiB RAW16 */
+ * and YUV regions): sizes for frames up to 3840x2160. IP 1.2.0: one CSI side
+ * spans 2 x (R + M) (MAS14 Table 6-74: RAW ch0, RAW ch1 reserved, metadata
+ * areas), 32 MiB + 8 KiB for R = 16 MiB, M = 4 KiB; the RAW region no longer
+ * holds both sides and the staging buffers, so the sides are in the test area
+ * (migration D56, ABI V0.4; the test area of this image is used by `dma` only,
+ * at +1 MiB). */
+#define CAM_SIDE(i) (FX1_FW_TEST_AREA_BASE + 0x1000000u + (i) * 0x2100000u)  /* 2 x (32 MiB + 8 KiB) */
+#define CAM_META_SIZE 0x1000u                                                /* embedded payload <= 3968 B */
+_Static_assert(FX1_MAP_DISJOINT(CAM_SIDE(0), 2u * (0x1000000u + CAM_META_SIZE), CAM_SIDE(1), 2u * (0x1000000u + CAM_META_SIZE)),
+               "CSI sides overlap");
+_Static_assert(FX1_MAP_END(CAM_SIDE(1), 2u * (0x1000000u + CAM_META_SIZE)) <= FX1_MAP_END(FX1_DDR_BASE, FX1_DDR_SIZE),
+               "CSI sides beyond DDR");
+_Static_assert(FX1_MAP_DISJOINT(CAM_SIDE(0), CAM_SIDE(1) + 2u * (0x1000000u + CAM_META_SIZE) - CAM_SIDE(0),
+                                FX1_FW_TEST_AREA_BASE + 0x100000u, 0x20000u),
+               "CSI sides overlap the `dma` command buffers");
 #define CAM_STAGING(i) (FX1_FW_RAW_BUF_BASE + 0x3000000u + (i) * 0x1000000u) /* 4 x 16 MiB (RAW10) */
 #define CAM_Y(i) (FX1_FW_YUV_BUF_BASE + 0x1000000u + (i) * 0x1400000u)     /* 4 NV12 slots */
 #define CAM_UV(i) (CAM_Y(i) + 0xC00000u)
@@ -395,6 +408,7 @@ static void build_cfg(void)
     cfg.csi_side[0] = CAM_SIDE(0);
     cfg.csi_side[1] = CAM_SIDE(1);
     cfg.csi_side_size = CAM_SIDE_SIZE;
+    cfg.csi_meta_size = CAM_META_SIZE;
     for (unsigned i = 0; i < FX1_ISP_NUM_BUFFERS; ++i) {
         cfg.staging[i] = CAM_STAGING(i);
         cfg.y[i] = CAM_Y(i);
@@ -610,6 +624,29 @@ static int capture(int argc, char** argv)
             }
         }
         out_line("");
+        if (!direct) { /* the CSI-2 metadata record of this frame's capture (V6.1) */
+            out("    meta");
+            if (!r->f.meta_valid) {
+                out_line(" missing");
+                ok = 0;
+            } else {
+                const fx1_csi2_meta* m = &r->f.meta;
+                out(": vc ");
+                out_dec(m->vc);
+                out(" frame_id ");
+                out_dec(m->frame_id);
+                out(" ts_ns ");
+                out_dec((uint32_t)m->timestamp_ns); /* low 32 bits */
+                out(" lines ");
+                out_dec(m->line_count);
+                out(" bytes ");
+                out_dec(m->byte_count);
+                out(" err ");
+                out_hex(m->err_summary);
+                out_line("");
+                if (m->frame_id != r->f.csi_frame_id || m->err_summary) ok = 0;
+            }
+        }
     }
     if (got < n) {
         out("  frame ");

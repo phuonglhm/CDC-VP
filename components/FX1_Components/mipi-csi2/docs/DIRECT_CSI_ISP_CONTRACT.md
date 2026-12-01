@@ -8,6 +8,37 @@ are recorded as P19–P36 in [spec_decisions.md](spec_decisions.md); the
 baseline, test inventory and review status are in
 [DIRECT_STATUS.md](DIRECT_STATUS.md).
 
+## 0. IP 1.2.0 update (CSR14 + MAS14 migration, 30/11/2026)
+
+The model now implements IP 1.2.0 (`CSR_V1_4` workbook, MAS v1.4 as revised).
+The baseline text below is kept as reviewed for D0–D5; where it differs, this
+section and the rows marked "IP 1.2.0" govern:
+
+- **TID:** `vc_exposure_map ? {vc[1], ~vc[0]} : vc` (MAS14 Table 668). The FX1
+  path is single-exposure (VP build parameter SENSOR_EXPOSURES = 1, migration
+  Q2), so the ISP's frames are on TID 0.
+- **Abort beats:** `asm_abort_mask` per MAS14 Figure 642 (D59). An abort on
+  the sensor path sends a null beat on TID 0 and one on TID 1. The ingress
+  discards the beat on the TID it does not follow (P24), so the TID 1 beat has
+  no effect on the frame.
+- **Frame gate:** a Short exposure only passes behind its Long one, and the
+  gate is closed while `axis_enable` = 0 (D20). `stream_follow_dma_drop`
+  skips a capture the DMA refuses (§11).
+- **Capture outcome** (`resolve_ledger`, §11): DROPPED means a Control FSM drop
+  only, including the skip of a refused capture with `stream_follow_dma_drop` 1.
+  A DMA refusal with `stream_follow_dma_drop` 0 and a DMA fault after the claim
+  leave the stream whole and the direct frame is published (D61, revised after
+  the V8 review F4 to the plan's acceptance V4.3/V7.1; MAS14 B1065). Each
+  capture reports its own terminal as soon as it is known, never behind an
+  older open capture, and always before its stream boundary (V8 review F2).
+- **Resets:** `reset_in_progress` = `soft_reset` || PHY reset sequence. The
+  Reset Gate blocks events for RST_TAIL after a reset (D64). A direct stop
+  that uses `fx1_csi2_soft_reset` also waits for `dma_busy` = 0.
+- **STREAM_CONFIG** (CSR14): bit 0 `axis_enable`, bit 1 `stream_format`
+  **0 = packed, 1 = RAW16**, bit 2 `stream_follow_dma_drop`, reset **0x1**.
+- **CSI DMA layout** (dump fixture): RAW ch0 at B, metadata record at B + 2R
+  (MAS14 Table 6-74). The dump windows cover both (V4).
+
 ## 1. Scope
 
 ```text
@@ -42,8 +73,8 @@ own specification.
 | `FTEL_IP_MIPI_CSI-2_CONTROLLER_MAS_v1.4.docx` | V1.4 (10/23/2026), `e2f708ca001d6e57` | Block 12 AXI4-Stream master, Table 6-67 signal list, Finalize Sequencer, integration constraints. Block 12 text is identical to v1.3 apart from table numbering (checked) |
 | `FTEL_IP_MIPI_CSI2_RX_Controller_HAS_V1.2.docx` | `7ee871a163a4bf6f` | interfaces |
 | `FTEL_HCMUT_CSI2_Requirement_V4_0.md` | `7d99b239b4cdbdc6` | pixel unpacking, §4.4 |
-| `FTEL_MEMORY_MAP_REGISTERS_v1_4.xlsx` (IP 1.1.0, 55 registers) | `d89a8fe6e1703b60` | **CSR baseline kept** (P19) |
-| `FTEL_IP_MIPI_CSI2_RX_CONTROLLER_CSR_V1_4.xlsx` (IP 1.2.0) | `3b219facf866e028` | not applied (later CSR migration C0–C7) |
+| `FTEL_MEMORY_MAP_REGISTERS_v1_4.xlsx` (IP 1.1.0, 55 registers) | `d89a8fe6e1703b60` | CSR baseline of D0–D5 (P19); **superseded by the IP 1.2.0 migration** (§0) |
+| `FTEL_IP_MIPI_CSI2_RX_CONTROLLER_CSR_V1_4.xlsx` (IP 1.2.0) | `3b219facf866e028` | **applied** by the IP 1.2.0 migration (§0) |
 | `FTEL_IP_ISP_MAS_v1.07.docx` | `3fa4097d8f000b4a` | ISP input boundary, input depth, admission, ODMA back-pressure |
 | `FTEL_IP_ISP_CSR_v1.07.xlsm` | `444e72f8d7fd3f35` | no input-source CSR exists (checked: no field selects the pixel source) |
 | CDC-VP | `36ad26a4b200232ff49570c2b31f1120ccec5bd3`, clean | code cross-check below |
@@ -62,14 +93,16 @@ Table 6-67 of the MAS v1.4, checked against `controller/src/stream_out.cpp`,
 | `m_axis_tlast` | end of line; forced on abort beats | end of line only (`stream_out.cpp:176`) | EOL, never end of frame |
 | `m_axis_tuser[0]` | SOF on the first beat | first beat of a frame only | the frame starts on the **accepted** SOF beat (`tvalid && tready`), once |
 | `m_axis_tuser[1]` | packet error or forced abort | set on data beats only by `err_wc_align` (last beat of the line, `stream_out.cpp:64, 87`); CRC/ECC/lane-abort errors are reported by the abort beat (§3.1) | any TUSER[1] makes the frame invalid |
-| `m_axis_tid[1:0]` | exposure index after `vc_exposure_map` | `fbs.vc & 3`; `vc_exposure_map` stored only (D09, C28); `supported_vc_mask` = 0x1 → always 0 | linear expects TID 0; another TID is discarded and counted (P24) |
+| `m_axis_tid[1:0]` | exposure index after `vc_exposure_map` | IP 1.2.0 (migration V4.2): `vc_exposure_map ? {vc[1], ~vc[0]} : vc` (MAS14 Table 668); single-exposure sensor and single-channel TPG with map 0 → TID 0 | linear expects TID 0; another TID is discarded and counted (P24) |
 | `fbs_ready` | from skid state, held 1 in DRAIN/INJECT | as specified; shared by stream and DMA sides (`stream_out.cpp:19-23`) | the stream stalls the DMA path and vice versa (TPG) |
-| `asm_abort_req/mask/done` | pulse, mask per exposure, done = observation | mask fixed 0x1 (`frame_control.cpp:237`): exactly one abort beat per abort; `abort_done` observation only | §3.1 |
-| `asm_skip_req`, `stream_follow_dma_drop` | v1.4 Block 12 | **not implemented** at the baseline (C29, D02; `CtlIn.dma_drop` never driven) | no skip; DMA drops do not reach the stream (§11) |
+| `asm_abort_req/mask/done` | pulse, mask per exposure, done = observation | IP 1.2.0 (MAS14 Figure 642, migration D59): mask 0x3 on the sensor path and in dual-channel TPG, the VC0 exposure in single-channel TPG; an abort sends one null beat per exposure in the mask (TID 0 then TID 1, the open line first); `abort_done` observation only | §3.1; the beat on the TID the ingress does not follow is discarded (P24) |
+| `asm_skip_req`, `stream_follow_dma_drop` | MAS14 Block 10/12 | IP 1.2.0 (migration V4.3): with STREAM_CONFIG bit 2 = 1, a capture the DMA refuses (no free buffer) is skipped whole on the stream (no abort beat) and marked dropped | §11 |
 | `axis_enable` | STREAM_CONFIG bit 0 | as specified; 1→0 requests an abort | |
 
 STREAM_CONFIG at the baseline (IP 1.1.0): bit 0 `axis_enable`, bit 1
 `stream_format` **0 = RAW16, 1 = packed**, reset **0x3** (enabled, packed).
+**IP 1.2.0 (CSR14):** bit 1 **0 = packed, 1 = RAW16**, bit 2
+`stream_follow_dma_drop`, reset **0x1** (§0).
 The direct path requires RAW16. The format may change only while the stream
 is disabled, and a single write that disables the stream and changes the
 format counts as a change while enabled (model warning). From reset the
@@ -319,7 +352,7 @@ P32)):
 | Hook event | When (baseline code) | Payload |
 |---|---|---|
 | `capture_start(seq, id, ts)` | cycle of the FS packet (sensor) or first accepted TPG beat; always before the SOF beat leaves the stream (`sys_datapath.cpp:275-277`) | capture sequence, CSI 14-bit FRAME_ID, FS timestamp (ns), epoch |
-| `capture_end(seq, outcome)` | from the capture ledger (`sys_datapath.cpp:36-54`): FE, next FS or core disable — **before the last stream beats leave** | OK, DROPPED (Control FSM drop: CRC, ECC, WC, lane abort, line buffer, format bridge, core disable), MISSING_FE (closed by the next FS; the CSI counts it delivered) |
+| `capture_end(seq, outcome)` | from the capture ledger (`sys_datapath.cpp` `resolve_ledger`): FE, next FS or core disable, once the DMA claim decision of the capture is known (one cycle after its start) — **before the last stream beats leave**; per capture, not held behind an older capture still open (V8 review F2); always before `capture_stream_end` of the same capture | OK, DROPPED (Control FSM drop: CRC, ECC, WC, lane abort, line buffer, format bridge, core disable, follow-DMA-drop skip with `stream_follow_dma_drop` 1), MISSING_FE (closed by the next FS; the CSI counts it delivered). A DMA refusal with `stream_follow_dma_drop` 0 is OK (D61 revised, V8 review F4) |
 | `capture_stream_end(seq)` | after `capture_end(seq)`: the last beat of the capture (its abort beat included) has left the stream master, or was suppressed by its frame gate or flushed (D1a review F2, D2a review F1); per capture, not ordered with the boundaries of other captures (D2a review F2) | capture sequence |
 | `reset(epoch)` | `resetn`, `soft_reset`, full reset: open captures end with no ledger event | outcome RESET for every open capture |
 
@@ -526,29 +559,36 @@ as invalid. ISP `BUF_DONE`/`FRAME_DONE` semantics are unchanged.
 
 ## 11. Direct + CSI RAW DMA (dump)
 
-Baseline coupling only (no `stream_follow_dma_drop`): a DMA refusal or
-overflow does not affect the stream (M20); the shared `fb_ready` couples
-stalls; with `dma_enable` = 1 `capture_end` is reported at the DMA
-finalisation. RAW dumps are associated with direct frames by CSI FRAME_ID
-(DMA buffer FRAME_ID ↔ context FRAME_ID). The ISP IDMA still reads nothing.
+IP 1.2.0 (migration V4.3, decision D61, revised 01/12/2026 after the V8 review
+F4 to the plan's acceptance "follow0 stream good + DMA drop"). The stream and the
+DMA path are independent except for the shared `fb_ready` (stalls couple)
+and `stream_follow_dma_drop` (STREAM_CONFIG bit 2). RAW dumps are associated
+with direct frames by CSI FRAME_ID (DMA buffer FRAME_ID ↔ context FRAME_ID).
+The ISP IDMA still reads nothing.
 
-**Outcome of a direct frame with the dump on (P33, D2b).** The CSI capture
-ledger (`sys_datapath.cpp` `resolve_ledger`) gives one outcome per capture,
-and the direct frame takes it:
+**Outcome of a direct frame with the dump on.** The CSI capture ledger
+(`sys_datapath.cpp` `resolve_ledger`) gives one outcome per capture: the
+outcome of its **stream** (Control FSM drop or not). A DMA-only result (a
+refusal with `stream_follow_dma_drop` 0, a fault after the claim) does not
+change it (MAS14 B1065: with follow 0 the DMA drop has no effect on the
+stream); the refusal is still counted by IRQ 14 / FRAME_DROP_COUNT (B1018),
+which aggregate both paths and do not say that the stream failed. The outcome
+is known at the capture's end and the claim decision of the DMA (which
+decides the follow 1 skip), not at the end of its buffer; the direct frame
+takes it:
 
 | DMA outcome of the capture | CSI `capture_end` | Stream | Direct frame |
 |---|---|---|---|
 | Valid (every write OKAY) | OK | whole frame | published |
-| Refused at the claim (no HW_OWNED side, misaligned base/stride, M04/M10/M11) | DROPPED | **whole frame** | CSI_DROPPED, never published (its ODMA buffer, if completed, released unread) |
-| Rewound, `err_frame_policy` 0 (AXI write error, layout error M03, RAW FIFO overflow M20, `dma_abort` M16) | DROPPED | **whole frame** | CSI_DROPPED, never published |
-| Released with error, `err_frame_policy` 1 (same causes) | **OK** | whole frame | **published** (the stream was not affected; only the dump is incomplete: SW_OWNED_ERROR + BUFFER_ERROR_INFO) |
-| Control-FSM drop (CRC, ECC, WC, lane abort, line buffer, format bridge, core disable) | DROPPED | cut, then abort | CSI_DROPPED, never published (the DMA side is aborted per its policy, counted dropped either way) |
-| Valid, while the stream master is draining / injecting an earlier abort (TREADY held low after a drop: sink mode, every beat taken and discarded, the frame gate blocks the SOF, `stream_out.h` `fbs_ready`) | OK | none | no context entry: retired NO_STREAM at the ingress; **the dump is whole and valid** (D2b `camera_direct_dump_stall`: FRAME_IDs 6 and 7 dumped during a 5-frame ISP pause) |
+| Refused at the claim (no HW_OWNED side: `dma_drop`), `stream_follow_dma_drop` 0 | **OK** (IRQ 14 / FRAME_DROP_COUNT + 1) | **whole frame** | **published**; no dump (D2b `camera_direct_dump_faults` seq 4) |
+| Refused at the claim, `stream_follow_dma_drop` 1 | DROPPED | skipped whole (frame gate, no abort beat) | no context entry: dropped without stream at the ingress (NO_STREAM), never published (`camera_direct_dump_faults` seq 14) |
+| Rewound, `err_frame_policy` 0 (AXI write error, region overflow, layout error, `dma_abort`) | **OK** | whole frame (D21) | **published**; no dump (side back to HW_OWNED) |
+| Released with error, `err_frame_policy` 1 (same causes) | OK | whole frame | published (only the dump is incomplete: SW_OWNED_ERROR + BUFFER_ERROR_INFO, P33) |
+| Control-FSM drop (CRC, ECC, WC, lane abort, line buffer, format bridge, core disable) | DROPPED | cut, then abort beats | CSI_DROPPED, never published (the DMA side is aborted per its policy, counted dropped either way) |
+| Valid, while the stream master is draining / injecting an earlier abort (TREADY held low after a drop: sink mode, every beat taken and discarded, the frame gate blocks the SOF, `stream_out.h` `fbs_ready`) | OK | none | no context entry: retired NO_STREAM at the ingress; **the dump is whole and valid** (D2b `camera_direct_dump_stall`) |
 
-So, at the baseline, the direct path follows the CSI's view of the capture:
-a dump failure under policy 0 costs the direct frame although its pixels
-reached the ISP; under policy 1 it does not. A policy that decouples them
-(`stream_follow_dma_drop`) is migration C4, not claimed here.
+Before IP 1.2.0 (baseline, D2b) a rewind also gave DROPPED and the outcome
+waited for the DMA finalisation; that coupling is removed (gap G16).
 
 A capture can therefore have a valid dump and no direct frame; software that
 associates dumps by FRAME_ID must also release the sides of captures that
@@ -559,10 +599,11 @@ stay SW-owned and every later capture is Refused (first D2b runs).
 capture N must be given back before the claim of capture N + 2. Firmware
 that spends longer than one frame period per frame (first D2b run: NV12 CRC
 plus RAW compare, ~4.4 ms of simulated CPU time at a 3 ms period) falls
-further behind each frame until a capture finds no HW_OWNED side: Refused,
-so the direct frame is CSI_DROPPED with all its lines (raw IRQ_STATUS:
-FRAME_DROPPED only, no BUFFER_OVERFLOW / LINE_BUFFER_FULL / AXI error;
-3 ms diagnostic run of `camera_direct_dump_wrap`). The D2b tests use an 8 ms
+further behind each frame until a capture finds no HW_OWNED side: Refused
+(raw IRQ_STATUS: FRAME_DROPPED only, no BUFFER_OVERFLOW / LINE_BUFFER_FULL /
+AXI error; 3 ms diagnostic run of `camera_direct_dump_wrap`). Before the V8
+review F4 that direct frame was CSI_DROPPED with all its lines; it is now
+published without a dump (follow 0). The D2b tests use an 8 ms
 frame period so that the checks of a frame end in its blanking.
 
 **Fault injection on fx1_soc (VP only, not a SoC model).** `--csi-dma-fault

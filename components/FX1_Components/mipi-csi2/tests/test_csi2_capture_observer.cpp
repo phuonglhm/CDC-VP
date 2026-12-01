@@ -153,10 +153,12 @@ struct Bench : sc_core::sc_module {
     }
     uint32_t rd(uint32_t off) { return xfer(tlm::TLM_READ_COMMAND, off, 0); }
     void wr(uint32_t off, uint32_t v) { xfer(tlm::TLM_WRITE_COMMAND, off, v); }
+    // From reset 0x1 (enabled, packed): disable with the format unchanged, set
+    // RAW16 (CSR14 stream_format 1), enable.
     void stream_raw16() {
-        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);
         wr(FX1_CSI2_STREAM_CONFIG, 0);
-        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK);
+        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);
+        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK | FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);
     }
 
     // `n` TPG frames of 32x8 back to back (short vertical blanking).
@@ -252,7 +254,8 @@ struct Bench : sc_core::sc_module {
         wr(FX1_CSI2_CORE_CONFIG, FX1_CSI2_CORE_CONFIG_CORE_ENABLE_MASK | FX1_CSI2_CORE_CONFIG_SOFT_RESET_MASK);
         wr(FX1_CSI2_CORE_CONFIG, FX1_CSI2_CORE_CONFIG_CORE_ENABLE_MASK);
         wait(10, SC_US);
-        check(rd(FX1_CSI2_STREAM_CONFIG) == FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK, "wrap: STREAM_CONFIG kept by soft_reset");
+        check(rd(FX1_CSI2_STREAM_CONFIG) == (FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK | FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK),
+              "wrap: STREAM_CONFIG (enabled, RAW16) kept by soft_reset");
         bool reset_seen = false;
         for (const Ev& e : rec.log) reset_seen = reset_seen || (e.k == Ev::Reset && e.epoch == epoch + 1);
         check(reset_seen, "wrap: source_reset with the new epoch");

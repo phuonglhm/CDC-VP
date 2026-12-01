@@ -17,6 +17,10 @@ void SysDatapath::reset(bool full) {
     fc_.reset(full);
     ctl_.reset();
     dma_.reset(full);
+    ecu_.reset(full);
+    ecu_in_ = {};
+    wc_unknown_ = false;
+    release_req_ = {};
     ledger_.clear();
     stream_wait_.clear();
     discard_ = 3;
@@ -28,34 +32,51 @@ void SysDatapath::core_disable() {
     pa_.reset();
     cdc_flush();
     stop_hold_ = true;
-    dma_.abort_all_dma();  // M16: core_enable 1 -> 0 aborts a capture in flight on the DMA path
+    // The DMA path follows the dropped captures (bind_drop, Control FSM
+    // dma_abort_req), MAS14 B1353/B1403; no direct abort here.
 }
 
-// M19: one outcome per capture. Dropped by Control FSM (capture_dropped) ->
-// dropped; DMA path not taking part -> delivered; otherwise the DMA outcome:
-// buffer released (valid or with error) -> delivered, rewound or no claim -> dropped.
+// VP observer only (direct CSI->ISP): one outcome per capture, the CSI's own
+// view of it under IP 1.2.0 (MAS14 B1018/B1065, CSR14 RD!G123; migration D61
+// as revised after the V8 review, F4). A capture is dropped only when Control
+// FSM drops it (capture_dropped, including the stream skip that a DMA refusal
+// causes with stream_follow_dma_drop = 1). A DMA refusal with follow = 0
+// (dma_drop: Refused) leaves the stream untouched (B1065): the capture reports
+// Ok; IRQ 14 / FRAME_DROP_COUNT and the DMA state still record the refusal. A
+// DMA fault after the claim (AXI error, region overflow, dma_abort) is likewise
+// not a stream outcome (D21). The outcome waits only for the claim decision,
+// made one cycle after capture_start (it decides the follow = 1 skip), never
+// for the end of the buffer.
 void SysDatapath::resolve_ledger() {
-    for (const auto& [id, out] : dma_.take_outcomes())
+    for (const auto& [id, out] : dma_.take_outcomes()) {
+        if (out != DmaOutcome::Claimed && out != DmaOutcome::Refused && out != DmaOutcome::NotTaking) continue;
         for (auto& e : ledger_)
             if (e.id == id && e.dma && e.out == DmaOutcome::None) {
                 e.out = out;
                 break;
             }
-    while (!ledger_.empty()) {
-        LedgerEntry& e = ledger_.front();
-        if (!e.ended || (e.dma && e.out == DmaOutcome::None)) break;  // in Frame Start order
-        const bool dropped =
-            e.ctl_dropped || (e.dma && (e.out == DmaOutcome::Rewound || e.out == DmaOutcome::Refused));
-        if (sys_ev_) {
-            if (dropped) sys_ev_->sys_frame_dropped();
-            else sys_ev_->sys_capture_done();
+    }
+    // Per capture (V8 review F2): an entry whose own end and claim decision are
+    // known reports now, whatever an older capture still waits for.
+    for (auto it = ledger_.begin(); it != ledger_.end();) {
+        const LedgerEntry& e = *it;
+        if (!e.ended || (e.dma && e.out == DmaOutcome::None)) {
+            ++it;
+            continue;
         }
+        const bool dropped = e.ctl_dropped;  // stream view only (D61 revised, V8 review F4)
         if (obs_)
             obs_->capture_end(e.seq, dropped ? CaptureOutcome::Dropped
                                      : e.missing_fe ? CaptureOutcome::MissingFe
                                                     : CaptureOutcome::Ok);
-        ledger_.pop_front();
+        it = ledger_.erase(it);
     }
+}
+
+bool SysDatapath::terminal_pending(uint64_t seq) const {
+    for (const auto& e : ledger_)
+        if (e.seq == seq) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------- CDC FIFO (C25)
@@ -122,6 +143,20 @@ void SysDatapath::pa_error(PaError e, int vc, unsigned line) {
         break;
     default: break;  // ECC1, unsupported DT, frame sync / frame level: not drop causes
     }
+    // ERROR_CAPTURE triggers (Table 6-61): frame sync (bits 1/3), CRC, ECC 2-bit,
+    // WC, lane abort; frame-level errors, ECC 1-bit and unsupported DT are not.
+    switch (e) {
+    case PaError::FrameSync: ecu_in_.trg[ErrorCaptureUnit::kFrameSync] = true; break;
+    case PaError::Crc: ecu_in_.trg[ErrorCaptureUnit::kCrc] = true; break;
+    case PaError::Ecc2: ecu_in_.trg[ErrorCaptureUnit::kEcc2] = true; break;
+    case PaError::Wc:
+        ecu_in_.trg[ErrorCaptureUnit::kWc] = true;
+        if (vc < 0) wc_unknown_ = true;
+        break;
+    case PaError::LaneAbort: ecu_in_.trg[ErrorCaptureUnit::kLaneAbort] = true; break;
+    default: break;
+    }
+    if (vc >= 0 && (e == PaError::FrameSync || e == PaError::Crc || e == PaError::Wc)) ecu_in_.err_vc = static_cast<unsigned>(vc & 1);
     if (pa_ev_) pa_ev_->pa_error(e, vc, line);
 }
 
@@ -174,7 +209,7 @@ void SysDatapath::cycle(const SysConfig& cfg, uint64_t now_ps, uint64_t now_ns) 
     const bool core_en = cfg.core_enable && !stop_hold_;
     if (stop_hold_) cdc_flush();
     const bool active_sel = mux_.active_sel();
-    const CtlOut co = ctl_.outputs(active_sel);
+    const CtlOut co = ctl_.outputs(active_sel, CtlCfg{cfg.fc.vc_exposure_map, cfg.fc.tpg_dual_vc_en});
     discard_ = co.force_discard;
 
     // Downstream handshakes, from the consumers back to Line Buffer.
@@ -184,8 +219,20 @@ void SysDatapath::cycle(const SysConfig& cfg, uint64_t now_ps, uint64_t now_ns) 
     const bool fbs_take = fbs_valid && axis_.fbs_ready();
     const bool fbd_valid = fb_.dma_valid();
     const OutBeat fbd = fbd_valid ? fb_.dma_head() : OutBeat{};
-    if (co.dma_abort_req) dma_.abort_all_ctl();  // first cycle of ST_HOLD
-    const bool fbd_ready = dma_.beat(fbd_valid, fbd);
+    // DMA (Block 13): Frame Binder on the registered events of the previous
+    // cycle and the ctx_slot / ctx_orphan registers, completion tokens; then
+    // the fbd beat (Pixel Writer) and the metadata word (Metadata Writer).
+    if (co.dma_abort_req) dma_.abort_req();  // first cycle of ST_HOLD
+    {
+        DmaFcIn regs;
+        for (unsigned x = 0; x < 2; ++x) {
+            regs.ctx_slot[x] = static_cast<uint8_t>(fc_.channel_slot(x));
+            regs.ctx_orphan[x] = fc_.orphan(x);
+        }
+        dma_.begin_cycle(cfg.dma, active_sel, tpg_.height_shadow(), regs);
+    }
+    const bool fbd_ready = dma_.fbd_ready(fbd_valid, fbd);
+    if (fbd_valid && fbd_ready) dma_.beat(fbd);
     const bool fb_ready = fb_.ready(cfg.fb);
     const bool lb_take = lb_.out_valid() && fb_ready;
     const PxBeat lb_head = lb_.out();
@@ -207,11 +254,15 @@ void SysDatapath::cycle(const SysConfig& cfg, uint64_t now_ps, uint64_t now_ns) 
     // Packet Analyzer: at most one word of the asynchronous FIFO per cycle.
     FcConfig fcc = cfg.fc;
     fcc.core_enable = core_en;
-    fcc.active_sel = active_sel;
-    fcc.dual_vc = false;  // linear profile (C28)
-    fcc.lead_vc = 0;
+    fcc.active_sel = active_sel;  // Event Source Select is done inside Frame Context (Table 6-41)
     fc_.begin_cycle(fcc, now_ns, co.capture_drop, co.drop_vc_mask);
     ctl_in_ = CtlIn{};
+    ecu_in_ = {};
+    wc_unknown_ = false;
+    // Metadata stream towards the DMA: the head word of the staging FIFO.
+    const bool meta_take = fc_.meta_valid() && dma_.meta_ready();
+    const bool dma_drop_now = dma_.take_dma_drop();  // decided by the Frame Binder of this cycle
+    if (meta_take) dma_.meta_word(fc_.meta_head());
     bp_valid_ = false;
     fc_fs_ = fc_fe_ = false;
     if (core_en && !cdc_.empty() && cdc_.front().edges >= p_.cdc_latency_cycles) {
@@ -221,20 +272,37 @@ void SysDatapath::cycle(const SysConfig& cfg, uint64_t now_ps, uint64_t now_ns) 
     }
     const TestPatternGenerator::Events tev = tpg_.clock(cfg.tpg, core_en, tpg_ready, mi.lb_empty);
     if (active_sel) {
-        if (tev.fs) fc_.frame_start(0, 0);
-        if (tev.fe) fc_.frame_end(0);
+        if (tev.fs) fc_.frame_start(tev.fvc, 0);  // tpg_fs / tpg_fe of the VC tpg_fvc (B0592)
+        if (tev.fe) fc_.frame_end(tev.fvc);
     }
-    const FcCycleOut fo = fc_.end_cycle();
+    // Error Capture Unit: cur_frame_id is the registered value of the cycle
+    // (B0923); cur_line is taken after this cycle's bp_eol, because the VP
+    // reports a CRC error in the cycle of its bp_eol (migration A9, MAS: the
+    // cycle after), so the line count matches MAS's "1-based failing line".
+    if (wc_unknown_) {
+        // D10: a truncated header has no channel; it is recorded as unknown
+        // (one packet per cycle, so no known-channel WC shares the cycle).
+        ecu_in_.trg[ErrorCaptureUnit::kWc] = false;
+        ecu_in_.trg[ErrorCaptureUnit::kLaneAbort] = true;
+    }
+    for (unsigned vc = 0; vc < 2; ++vc) {
+        ecu_in_.cur_frame_id[vc] = fc_.cur_frame_id(vc);
+        ecu_in_.cur_line[vc] = fc_.cur_line(vc);
+    }
+    if (evt_block_ && evt_block_()) ecu_in_.trg = {};  // triggers are gated events (err_*_g, B1137)
+    if (ecu_.clock(ecu_in_) && sys_ev_) sys_ev_->sys_error_capture(ecu_.error_capture());
+    const FcCycleOut fo = fc_.end_cycle(meta_take);
 
     // Register updates.
-    axis_.clock(tready, fbs_valid, fbs, co.asm_abort_req, co.asm_abort_mask, cfg.fb.axis_enable);
+    axis_.clock(tready, fbs_valid, fbs, co.asm_abort_req, co.asm_abort_mask, cfg.fb.axis_enable, co.asm_skip_req,
+                co.asm_skip_mask, cfg.fc.vc_exposure_map);
     bool fb_ovf = false;
     if (co.fb_flush) fb_.reset();
     else fb_ovf = fb_.clock(cfg.fb, lb_take ? &lb_head : nullptr, fbs_take, fbd_valid && fbd_ready);
     bool lb_ovf = false;
     // M18: the entry carries the frame id of its capture (after this cycle's frame events).
     if (wr_valid) {
-        wr.tag = fc_.cur_frame_id(wr.vc & 1u);
+        wr.tag = fc_.frame_id_now(wr.vc & 1u);
         wr.seq = fc_.cur_capture_seq(wr.vc & 1u);  // VP observer sideband
     }
     if (co.lb_flush) lb_.reset();
@@ -258,34 +326,43 @@ void SysDatapath::cycle(const SysConfig& cfg, uint64_t now_ps, uint64_t now_ns) 
     ctl_in_.capture_dropped = fo.capture_dropped;
     ctl_in_.ev_fs = fo.ev_fs;
     ctl_in_.ev_vc = fo.ev_vc;
-    ctl_in_.lead_vc = 0;
-    ctl_.clock(ctl_in_);  // frame_drop_pulse: counting is done by the capture ledger (M19)
+    ctl_in_.lead_vc = fc_.lead_vc();
+    ctl_in_.dma_drop = dma_drop_now;  // Frame Binder: one cycle after capture_start (B1347)
+    ctl_in_.follow_dma_drop = cfg.fb.follow_dma_drop;
+    const bool frame_drop_pulse = ctl_.clock(ctl_in_);  // IRQ 14 / FRAME_DROP_COUNT (B1018, migration D02)
     // DMA claim and capture boundaries, ends before starts (a sync close and the
     // next lead Frame Start share a cycle).
     for (unsigned s = 0; s < 2; ++s)
         if (fo.capture_end[s]) {
-            const uint16_t id = fc_.slot_frame_id(s);
+            const uint64_t seq = fc_.slot_seq(s);
             for (auto& e : ledger_)
-                if (e.id == id && !e.ended) {
+                if (e.seq == seq && !e.ended) {
                     e.ended = true;
                     e.ctl_dropped = fo.capture_dropped[s];
                     e.missing_fe = fo.capture_missing_fe[s];
                 }
             if (obs_) stream_wait_.push_back(fc_.slot_seq(s));
-            dma_.capture_end(id);
         }
     for (unsigned s = 0; s < 2; ++s)
         if (fo.capture_start[s]) {
             LedgerEntry e;
             e.id = fc_.slot_frame_id(s);
             e.seq = fc_.slot_seq(s);
-            e.dma = dma_.capture_start(e.id, cfg.dma, core_en, active_sel);
+            e.dma = true;  // resolved by the DMA outcome (NotTaking when the path did not take part)
             ledger_.push_back(e);
         }
-    dma_.cycle_end(b2p_.out().count == 0 && lb_.empty() && fb_.dma_side_empty());
-    if (sys_ev_)
-        for (unsigned s = 0; s < 2; ++s)  // TIMESTAMP (C30) before any outcome of this cycle
-            if (fo.capture_start[s]) sys_ev_->sys_capture_start(fc_.slot_frame_id(s), fc_.slot_timestamp(s));
+    {
+        DmaFcIn now;
+        now.capture_start = fo.capture_start;
+        now.capture_end = fo.capture_end;
+        now.capture_dropped = fo.capture_dropped;
+        now.ev_fs = fo.ev_fs;
+        now.ev_vc = fo.ev_vc;
+        now.lead_vc = fc_.lead_vc();
+        for (unsigned s = 0; s < 2; ++s) now.slot_frame_id[s] = fc_.slot_frame_id(s);
+        dma_.end_cycle(now, release_req_);
+        release_req_ = {};
+    }
     if (obs_)
         for (unsigned s = 0; s < 2; ++s)
             if (fo.capture_start[s]) obs_->capture_start(fc_.slot_seq(s), fc_.slot_frame_id(s), fc_.slot_timestamp(s), epoch_);
@@ -302,10 +379,15 @@ void SysDatapath::cycle(const SysConfig& cfg, uint64_t now_ps, uint64_t now_ns) 
 
     // Events towards the register file.
     if (!sys_ev_) return;
+    for (unsigned s = 0; s < 2; ++s)
+        if (fo.capture_end[s]) sys_ev_->sys_capture_end(fc_.slot_frame_id(s), fo.capture_done, fo.done_timestamp);
+    if (frame_drop_pulse) sys_ev_->sys_frame_dropped();
+    if (fo.meta_overflow) sys_ev_->sys_meta_overflow();
     const bool lbf = mi.lb_full && !active_sel;
     if (lbf && !lb_full_q_) sys_ev_->sys_line_buffer_full();
     lb_full_q_ = lbf;
-    if (lb_ovf && !lb_ovf_q_) sys_ev_->sys_line_buffer_overflow();
+    // D19 (RD!G121, B0754): every refused write is a new loss event, not only the first of a run.
+    if (lb_ovf) sys_ev_->sys_line_buffer_overflow();
     lb_ovf_q_ = lb_ovf;
     if (fb_ovf) sys_ev_->sys_fmtbridge_overflow();
     if (b2p_.out().count && b2p_.out().err_wc_align) sys_ev_->sys_err_wc_align();
@@ -332,7 +414,7 @@ bool SysDatapath::stream_resident(uint64_t seq) const {
 void SysDatapath::observe_stream_ends() {
     for (auto it = stream_wait_.begin(); it != stream_wait_.end();) {
         const uint64_t seq = *it;
-        if (stream_resident(seq)) {
+        if (stream_resident(seq) || terminal_pending(seq)) {  // terminal first (V8 review F2)
             ++it;
             continue;
         }
@@ -343,7 +425,7 @@ void SysDatapath::observe_stream_ends() {
 }
 
 bool SysDatapath::quiescent(const SysConfig& cfg) const {
-    if (stop_hold_ || !dma_.quiescent() || !stream_wait_.empty()) return false;
+    if (stop_hold_ || !dma_.quiescent() || !stream_wait_.empty() || release_req_[0] || release_req_[1]) return false;
     return cdc_.empty() && !cdc_marker_pending_ && b2p_.quiescent() && tpg_.quiescent(cfg.tpg, cfg.core_enable) &&
            mux_.quiescent(cfg.tpg.enable, lb_.empty()) && lb_.empty() && fb_.quiescent() && axis_.quiescent() &&
            fc_.quiescent() && ctl_.quiescent(cfg.core_enable, cfg.fb.axis_enable) && !lb_full_q_ && !lb_ovf_q_;

@@ -39,7 +39,7 @@ TPG path:                                             Test Pattern Generator ─
 | `m_axis_tlast` | 1 | end of **line** (never end of frame) |
 | `m_axis_tuser[0]` | 1 | start of frame: first beat of a frame, once |
 | `m_axis_tuser[1]` | 1 | error: a packet error reported on a data beat, or the abort beat |
-| `m_axis_tid` | 2 | exposure index; 0 for the linear (single-exposure) configuration used here |
+| `m_axis_tid` | 2 | exposure index after `vc_exposure_map`: 0 = Long, 1 = Short. The FX1 configuration is single-exposure: frames on TID 0. An abort on the sensor path also sends a null beat on TID 1 (§5), which a receiver that follows TID 0 only ignores |
 
 There is no end-of-frame signal: a frame ends with the TLAST of its last line,
 known from the configured height, or with an abort beat. The stream carries
@@ -71,7 +71,9 @@ Pseudocode for a receiver:
 
 ```text
 on every clock edge where tvalid && tready:
-    if tkeep == 0x00 and tlast and tuser[1]:      # abort beat (§5)
+    if tid != expected_tid:                        # another exposure, its abort beats included
+        discard the beat (it is still accepted)
+    elif tkeep == 0x00 and tlast and tuser[1]:    # abort beat (§5)
         mark the current frame bad -- also when its H lines are already complete
         wait for the next SOF
     else:
@@ -106,9 +108,9 @@ last line, §5), and some capture errors never appear on the stream at all.
 | Case | What the stream shows | Note |
 |---|---|---|
 | Word count not a whole pixel group (line too short by a byte) | `tuser[1] = 1` on the **last beat of that line**, with TLAST; the frame continues | the samples of that beat are not reliable; the frame is bad |
-| CRC error, ECC double error, truncated packet (burst ends before its word count), lane abort, Line Buffer overflow, Format Bridge overflow, controller disabled | the controller drops the capture: the beats it already holds leave, then **one abort beat** `tkeep 0x00, tlast 1, tuser 0b10`, then nothing of that frame | a CRC error is known only after its line: that line may already have left complete with its TLAST before the abort beat |
-| CRC error on the **last** line | all H lines leave complete and correct, **then** the abort beat | the abort beat comes after a payload-complete frame and before the next SOF; it still invalidates that frame (`bfm_crc_last`) |
-| Stream disabled during a frame (`STREAM_CONFIG.axis_enable` 1 → 0) | as above: held beats, then the abort beat | |
+| CRC error, ECC double error, truncated packet (burst ends before its word count), lane abort, Line Buffer overflow, Format Bridge overflow, controller disabled | the controller drops the capture: the beats it already holds leave, then **one abort beat per exposure** `tkeep 0x00, tlast 1, tuser 0b10`: on the sensor path one on TID 0 then one on TID 1 (MAS v1.4 Figure 642; a line still open is closed first, on its own TID), then nothing of that frame | a CRC error is known only after its line: that line may already have left complete with its TLAST before the abort beats. A receiver following TID 0 uses the TID 0 beat and discards the TID 1 one |
+| CRC error on the **last** line | all H lines leave complete and correct, **then** the abort beats (TID 0, TID 1) | the abort beat comes after a payload-complete frame and before the next SOF; it still invalidates that frame (`bfm_crc_last`) |
+| Stream disabled during a frame (`STREAM_CONFIG.axis_enable` 1 → 0) | as above: held beats, then the abort beat(s): one on TID 0 for the single-channel TPG (`tpg_abort`), TID 0 and TID 1 on the sensor path | after the stream is enabled again, nothing is sent until the next Start of Frame (frame gate) |
 | Controller reset | TVALID drops; no TLAST, no abort beat | the receiver must be reset with it |
 
 - The abort beat can close an open line (TLAST without the line's last
@@ -134,12 +136,14 @@ last line, §5), and some capture errors never appear on the stream at all.
 
 ## 6. Configuration used for the samples
 
-Controller registers of the FX1 CSI-2 RX (IP 1.1.0 register map):
+Controller registers of the FX1 CSI-2 RX (IP 1.2.0 register map, workbook
+CSR v1.4):
 
 1. Release reset. `CORE_CONFIG` resets to `core_enable = 1`.
-2. RAW16 stream. `STREAM_CONFIG` resets to `0x3` (enabled, **packed**); the
-   format may change only while the stream is disabled. Write `0x2`
-   (disabled, format unchanged), then `0x0` (RAW16, disabled), then `0x1`
+2. RAW16 stream. `STREAM_CONFIG` resets to `0x1` (enabled, **packed**: bit 1
+   `stream_format` 0 = packed, 1 = RAW16; bit 2 `stream_follow_dma_drop` 0);
+   the format may change only while the stream is disabled. Write `0x0`
+   (disabled, still packed), then `0x2` (RAW16, disabled), then `0x3`
    (RAW16, enabled).
 3. TPG sessions: `TPG_RESOLUTION = height << 16 | width`, `TPG_BLANKING`
    (vertical blanking in the upper half), `TPG_CONTROL.tpg_enable` (bit 0),
@@ -156,10 +160,10 @@ The CSI DMA to memory is off in all sessions.
 | `tpg_raw12` | TPG RAW12 32×8 | TREADY = 1: 8 full beats per line, SOF on the first beat, TLAST on beat 7 | `traces/tpg_raw12.*`, `expected/tpg_raw12_32x8.csv` |
 | `tpg_raw10` | TPG RAW10 32×8 | same, samples in [9:0] | `traces/tpg_raw10.*`, `expected/tpg_raw10_32x8.csv` |
 | `tpg_stall` | TPG RAW12 32×8 | fixed TREADY pattern: the SOF beat refused 3 cycles, line 2 beat 3 refused 4, line 4's TLAST beat refused 5, every beat of line 6 refused once; the accepted payload equals `tpg_raw12` | `traces/tpg_stall.*`, `expected/tpg_raw12_32x8.csv` |
-| `tpg_abort` | TPG RAW12 32×8 | stream disabled after line 3 beat 4: held beats leave, then the abort beat | `traces/tpg_abort.*` |
+| `tpg_abort` | TPG RAW12 32×8 | stream disabled after line 3 beat 4: held beats leave, then the abort beat (TID 0 only: single-channel TPG) | `traces/tpg_abort.*` |
 | `bfm_tail` | sensor RAW12 34×8 | 9 beats per line, the last with 2 samples, `tkeep 0x0F` | `traces/bfm_tail.*`, `expected/bfm_raw12_34x8.csv` |
-| `bfm_crc` | sensor RAW12 34×8, two frames | frame 1 line 3 with a bad CRC: lines 0–3 leave (36 beats), then the abort beat; frame 2 complete | `traces/bfm_crc.*`, `expected/bfm_raw12_34x8.csv` (frame 2) |
-| `bfm_crc_last` | sensor RAW12 34×8, two frames | frame 1 line 7 (the last) with a bad CRC: all 72 payload beats leave correct, then the abort beat; frame 2 complete | `traces/bfm_crc_last.*`, `expected/bfm_raw12_34x8.csv` (both frames' payload) |
+| `bfm_crc` | sensor RAW12 34×8, two frames | frame 1 line 3 with a bad CRC: lines 0–3 leave (36 beats), then the abort beats on TID 0 and TID 1; frame 2 complete | `traces/bfm_crc.*`, `expected/bfm_raw12_34x8.csv` (frame 2) |
+| `bfm_crc_last` | sensor RAW12 34×8, two frames | frame 1 line 7 (the last) with a bad CRC: all 72 payload beats leave correct, then the abort beats on TID 0 and TID 1; frame 2 complete | `traces/bfm_crc_last.*`, `expected/bfm_raw12_34x8.csv` (both frames' payload) |
 | `bfm_wc` | sensor RAW12 34×8 | line 3 one byte short: `tuser[1]` with `tkeep 0x0F`, TLAST on line 3's last beat; the frame continues | `traces/bfm_wc.*` |
 
 Paths are relative to `data/`. File formats (CSV, header line first):
@@ -221,20 +225,22 @@ while bytes arrive from the 2 lanes):
 `bfm_crc`, accepted beats around the drop (frame 1 line 3 bad CRC):
 
 ```text
-index cycle tdata            tkeep tlast tuser
-35    88881 00000000062e0609 0x0f  1     0     <- line 3 left complete
-36    88884 0000000000000000 0x00  1     2     <- abort beat: frame 1 is invalid
-37    90733 00a90084005f003a 0xff  0     1     <- frame 2 SOF
+index cycle tdata            tkeep tlast tuser tid
+35    88881 00000000062e0609 0x0f  1     0     0   <- line 3 left complete
+36    88884 0000000000000000 0x00  1     2     0   <- abort beat: frame 1 is invalid
+37    88885 0000000000000000 0x00  1     2     1   <- abort beat of the other exposure (TID 1): ignored on TID 0
+38    90733 00a90084005f003a 0xff  0     1     0   <- frame 2 SOF
 ```
 
 `bfm_crc_last`, accepted beats at the end of frame 1 (bad CRC on the last
 line):
 
 ```text
-index cycle tdata            tkeep tlast tuser
-71    89764 0000000007c2079d 0x0f  1     0     <- line 7 complete: payload complete, 72 beats
-72    89767 0000000000000000 0x00  1     2     <- abort beat: frame 1 is invalid after all
-73    90733 00a90084005f003a 0xff  0     1     <- frame 2 SOF
+index cycle tdata            tkeep tlast tuser tid
+71    89764 0000000007c2079d 0x0f  1     0     0   <- line 7 complete: payload complete, 72 beats
+72    89767 0000000000000000 0x00  1     2     0   <- abort beat: frame 1 is invalid after all
+73    89768 0000000000000000 0x00  1     2     1   <- abort beat on TID 1
+74    90733 00a90084005f003a 0xff  0     1     0   <- frame 2 SOF
 ```
 
 `bfm_wc`, line 3 one byte short:

@@ -66,6 +66,41 @@ def memory_map(header):
     }
 
 
+def csi2_ip(source):
+    """CSI-2 RX IP of this build: version, its specifications, and the build
+    parameters of the fx1_soc instance (D62: the FX1 value, read from the
+    platform header, kept apart from the component default)."""
+    mm = os.path.join(source, "components", "FX1_Components", "fx1_map", "include", "fx1", "fx1_memory_map.h")
+    regs = os.path.join(source, "components", "FX1_Components", "mipi-csi2", "driver", "include", "fx1_csi2",
+                        "fx1_csi2_regs.h")
+    def define(path, name):
+        m = re.search(r"#define\s+" + name + r"\s+(?:FX1_U32\()?(0x[0-9A-Fa-f]+|\d+)u?", open(path).read())
+        if not m:
+            raise SystemExit("write_manifest: %s not found in %s" % (name, path))
+        return int(m.group(1), 0)
+    ver = define(regs, "FX1_CSI2_IP_VERSION_EXPECTED")
+    ctl = os.path.join(source, "components", "FX1_Components", "mipi-csi2", "controller", "include", "fx1_csi2",
+                       "csi2_rx_controller.h")
+    m = re.search(r"unsigned max_outstanding = (\d+);", open(ctl).read())
+    if not m:
+        raise SystemExit("write_manifest: the component default MAX_OUTSTANDING not found in " + ctl)
+    default_mo = int(m.group(1))
+    return {
+        "version": "%d.%d.%d" % (ver >> 16, (ver >> 8) & 0xFF, ver & 0xFF),
+        "register_map": "FTEL_IP_MIPI_CSI2_RX_CONTROLLER_CSR_V1_4.xlsx (56 registers, 211 fields)",
+        "mas": "FTEL_IP_MIPI_CSI-2_CONTROLLER_MAS_v1.4.docx",
+        "max_outstanding": {"fx1_soc": define(mm, "FX1_CSI2_MAX_OUTSTANDING"), "component_default": default_mo,
+                            "scope": "CSI DMA RAW and metadata writes; not the ISP ODMA"},
+        "sensor_exposures": 1,
+        "sensor_clock_lane": "non-continuous by default (VP deviation P16); --camera-clock continuous = MAS",
+        "unsupported": [],
+        "integration_deviations": [
+            "PHY_STATUS.cl_ulps: read from the PHY receiver core's internal net (clock-lane UlpsActiveNot), "
+            "which the delivered macro top does not export; valid after the PHY start-up (D74, OQ10 open for silicon)"],
+        "bring_up_step13": "fx1_csi2_wait_stream_ready (MAS14 B1592), called by the camera manager after sensor stream-on",
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", required=True, help="package root (vp/, sw/)")
@@ -157,13 +192,16 @@ def main():
                    "ADC", "TRNG", "OTP", "PMU/CMU/clock-reset", "caches", "MMU"],
         "camera": {
             "built": "CSI-2 RX" in ver,
-            "option": "--camera [--camera-raw FILE]",
+            "option": "--camera [--camera-raw FILE] [--camera-clock continuous|noncontinuous]",
+            "csi2_ip": csi2_ip(a.source),
             "dphy_model": "mipirxphy, converted to SystemC from RTL/netlists/analog models",
             "dphy_model_provenance": "pending: supplier, owner and original licence not confirmed",
             "firmware": "camera manager (CSI-2 -> ISP -> NV12), FreeRTOS CLI `camera` commands, "
                         "camera and camera -> ISP examples",
             "open_items": ["RAW12 zero-copy writes the ISP's IDMA_BUF_ADDR outside the ISP driver: "
                            "to be confirmed by the ISP owner",
+                           "CSI-2 RX IP 1.2.0: VP readings of the CSR14/MAS14 ambiguities pending owner approval "
+                           "(decision record CSI2_V14_DECISIONS, owner queries OQ1-OQ14)",
                            "drivers/camera/fx1_i2c.c completion check after preemption: reviewed and regression-"
                            "tested, sign-off by the CSI-2 owner pending"],
         },

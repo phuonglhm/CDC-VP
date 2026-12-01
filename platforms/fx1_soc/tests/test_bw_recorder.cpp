@@ -272,15 +272,33 @@ int sc_main(int argc, char** argv)
         CHECK(b.done && me.done && mc.done, "benches completed");
         for (auto& tb : tick_bench) CHECK(tb->done, "same-tick bench completed");
         for (auto& r : tick_bw) r->finish("pass");
+        // fx1-bw/2 (V7.2): a MIPI_DMA issue names its AXI ID when the counter
+        // knows it (metadata record: 2 / 3), nothing otherwise.
+        cdc::platforms::fx1_soc::DmaEventSink::issue meta{0, 9001, true, 0x81002000u, 40, true, sc_core::sc_time_stamp()};
+        meta.axi_id = 2;
+        bw.dma_issue(meta);
+        bw.dma_response(0, 9001, sc_core::sc_time_stamp(), true);
+        cdc::platforms::fx1_soc::DmaEventSink::issue plain{1, 9002, false, 0x81000000u, 64, false, sc_core::sc_time_stamp()};
+        bw.dma_issue(plain);
+        bw.dma_response(1, 9002, sc_core::sc_time_stamp(), true);
         bw.finish("pass");
         bw_early.finish("pass");
         bw_control.finish("pass");
     }
     std::ifstream in(path);
     for (std::string l; std::getline(in, l);) all.push_back(l);
-    CHECK(!all.empty() && has(all.front(), "\"ev\":\"header\"") && has(all.front(), "\"schema\":\"fx1-bw/1\""),
+    CHECK(!all.empty() && has(all.front(), "\"ev\":\"header\"") && has(all.front(), "\"schema\":\"fx1-bw/2\""),
           "header first, schema");
     CHECK(!all.empty() && has(all.front(), "\"time_resolution_fs\":1000"), "time resolution from SystemC (1 ps)");
+    {
+        bool meta_ok = false, plain_ok = false;
+        for (const auto& l : all) {
+            if (has(l, "\"ph\":\"issue\"") && has(l, "\"id\":9001")) meta_ok = has(l, "\"m\":\"MIPI_DMA\"") && has(l, "\"axid\":2");
+            if (has(l, "\"ph\":\"issue\"") && has(l, "\"id\":9002")) plain_ok = !has(l, "\"axid\"");
+        }
+        CHECK(meta_ok, "MIPI_DMA issue carries axid (fx1-bw/2)");
+        CHECK(plain_ok, "an issue without an AXI ID has no axid field");
+    }
     CHECK(!all.empty() && has(all.front(), "\"package\":\"test \\\"q\\\"\""), "strings escaped");
     CHECK(!all.empty() && has(all.back(), "\"ev\":\"footer\"") && has(all.back(), "\"complete\":1") &&
               has(all.back(), "\"window_open\":0"),

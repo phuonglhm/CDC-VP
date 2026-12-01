@@ -3,10 +3,10 @@
 //
 //   test_fx1_csi2_controller <case>
 //
-// Oracle: tests/data/csr_v1_4_table.inc, generated from the v1.4 workbook by
-// tools/csr_workbook.py (independent of the model, whose access semantics and
-// reset values are written by hand) and the decision IDs of
-// docs/spec_decisions.md. Datapath events are injected through the hw_*
+// Oracle: tests/data/csr_v14_table.inc, produced from the CSR14 workbook (IP
+// 1.2.0) by tools/csr_oracle.py, a parser independent of the production
+// generator tools/csr_workbook.py whose header the model uses; and the decision
+// IDs of docs/spec_decisions.md. Datapath events are injected through the hw_*
 // interface (unit-test only); PHY status and IRQ 9-11 come from the PHY.
 #include <cstdint>
 #include <cstdio>
@@ -61,27 +61,31 @@ struct Field {
     int row;
 };
 const Field kFields[] = {
-#include "data/csr_v1_4_table.inc"
+#include "data/csr_v14_table.inc"
 };
 
 constexpr unsigned kMaxLanes = 4;
-constexpr uint32_t kMaxLanesEnc = 3;  // 11 = 4 lanes
+constexpr uint32_t kMaxLanesEnc = 3;      // 11 = 4 lanes
+constexpr uint32_t kMaxOutstanding = 8;   // MAX_OUTSTANDING default (B0227/R63)
 
 uint32_t fmask(const Field& f) { return static_cast<uint32_t>(((1ull << (f.hi - f.lo + 1)) - 1) << f.lo); }
 
-// Fields that mirror a live PHY output and therefore read the PHY's value
-// after reset rather than the workbook reset value (deviation P11):
-// cl_ulpsclknot is active low and the model drives 1 (not in ULPS) also in shutdown.
-uint32_t live_phy_mask(uint32_t off) {
-    return off == FX1_CSI2_PHY_STATUS ? FX1_CSI2_PHY_STATUS_CL_ULPSCLKNOT_MASK : 0u;
-}
+// Fields that mirror a live PHY output and could read the PHY's value after
+// reset rather than the workbook reset value. IP 1.2.0: cl_ulps_line is the
+// inverse of the active-low PHY output, so it reads the reset value 0 with the
+// PHY in shutdown and no exception is left (P11 retired).
+uint32_t live_phy_mask(uint32_t) { return 0u; }
 
 // Workbook reset value of a register (build-parameter fields at their built value).
 uint32_t wb_reset(uint32_t off) {
     uint32_t v = 0;
     for (const auto& f : kFields)
         if (f.off == off) {
-            const uint32_t r = f.reset < 0 ? kMaxLanesEnc : static_cast<uint32_t>(f.reset);
+            // Build-parameter fields read their built value (parameter-aware reset, D34).
+            const uint32_t param = std::string(f.field) == "max_lanes" ? kMaxLanesEnc
+                                 : std::string(f.field) == "max_outstanding" ? kMaxOutstanding : 0xDEADu;
+            if (f.reset < 0 && param == 0xDEADu) std::fprintf(stderr, "unknown build parameter field %s\n", f.field), ++g_fail;
+            const uint32_t r = f.reset < 0 ? param : static_cast<uint32_t>(f.reset);
             v |= (r << f.lo) & fmask(f);
         }
     return v;
@@ -164,7 +168,7 @@ struct Tb : sc_core::sc_module {
 
     void release_reset() {
         resetn.write(true);
-        wait(1, SC_US);  // power-up PHY reset pulse (200 ns) is over
+        wait(2, SC_US);  // power-up PHY reset pulse (200 ns) and RST_TAIL (256 sys_clk = 1.024 us) are over (MAS14 B1136)
     }
 
     // ------------------------------------------------------------------ cases
@@ -175,8 +179,11 @@ struct Tb : sc_core::sc_module {
             CHECK_EQ(rd(off) & ~live, want & ~live);
             CHECK_EQ(dbg(off) & ~live, want & ~live);
         }
-        // P11: the PHY in shutdown reports "not in ULPS" on its active-low output.
-        CHECK_EQ(rd(FX1_CSI2_PHY_STATUS), FX1_CSI2_PHY_STATUS_CL_ULPSCLKNOT_MASK);
+        // PHY in shutdown: not in ULPS, so cl_ulps_line (active high) reads 0.
+        CHECK_EQ(rd(FX1_CSI2_PHY_STATUS), 0u);
+        CHECK_EQ(rd(FX1_CSI2_IP_VERSION), 0x00010200u);
+        CHECK_EQ(rd(FX1_CSI2_DMA_ATTR), 0x00080FF0u);  // max_burst_len 0xFF, max_outstanding 8
+        CHECK_EQ(rd(FX1_CSI2_STREAM_CONFIG), 0x1u);    // enabled, packed
     }
 
     void csr_access() {
@@ -256,10 +263,19 @@ struct Tb : sc_core::sc_module {
     void csr_reserved() {
         release_reset();
         ctl.hw_raise_irq(IRQ_FRAME_RECEIVED);
-        for (uint32_t off : {0x1Cu, 0x3Cu, 0x5Cu, 0x8Cu, 0xB8u, 0xBCu, 0xDCu, 0xF8u, 0xFCu}) {
+        // Every word offset of 0x00..0xFC the workbook does not define (IP 1.2.0:
+        // 0xB8 is META_AREA_SIZE).
+        const std::vector<uint32_t> regs = wb_offsets();
+        unsigned holes = 0;
+        for (uint32_t off = 0; off < 0x100; off += 4) {
+            bool defined = false;
+            for (uint32_t r : regs) defined = defined || r == off;
+            if (defined) continue;
+            ++holes;
             wr(off, 0xFFFFFFFFu);
             CHECK_EQ(rd(off), 0u);
         }
+        CHECK_EQ(holes, 64u - 56u);
         // 0x100..0xFFF: DECERR without side effect; no aliasing onto 0x44.
         unsigned char ones[4] = {0xFF, 0xFF, 0xFF, 0xFF}, rb[4] = {};
         for (uint64_t a : {0x100ull, 0x144ull, 0xFFCull, 0x1000ull, 0x1044ull}) {
@@ -267,6 +283,68 @@ struct Tb : sc_core::sc_module {
             CHECK(access(tlm::TLM_READ_COMMAND, a, rb, 4) == tlm::TLM_ADDRESS_ERROR_RESPONSE);
         }
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 1u << IRQ_FRAME_RECEIVED);
+    }
+
+    // IP boundary of Block 14 (V1.3, MAS14 Table 6-85, B1520, B1531, B1532):
+    // address bits [1:0] are not decoded, WSTRB selects the bytes, every access
+    // to 0x00..0xFF is OKAY, 0x100..0xFFF is DECERR without effect. The TLM
+    // adapter's SLVERR for odd shapes is checked in csr_partial (D42).
+    void axil_boundary() {
+        using R = Csi2RxController::AxiResp;
+        release_reset();
+        uint32_t v = 0;
+        const uint32_t r = FX1_CSI2_EXPECTED_RESOLUTION;
+        for (uint32_t low = 0; low < 4; ++low) {  // the same word whatever bits [1:0] say
+            CHECK(ctl.axil_write(r + low, 0xA1B2C3D4u + low, 0xF) == R::Okay);
+            CHECK(ctl.axil_read(r + (3 - low), v) == R::Okay);
+            CHECK_EQ(v, 0xA1B2C3D4u + low);
+        }
+        CHECK(ctl.axil_write(r + 1, 0x11223344u, 0x5) == R::Okay);  // lanes 0 and 2 only
+        CHECK(ctl.axil_read(r, v) == R::Okay);
+        CHECK_EQ(v, 0xA122C344u);
+        CHECK(ctl.axil_write(r, 0xFFFFFFFFu, 0x0) == R::Okay);  // no strobe: nothing written (B1520)
+        CHECK(ctl.axil_read(r, v) == R::Okay);
+        CHECK_EQ(v, 0xA122C344u);
+        // RO register: OKAY, write ignored. WO field / register: reads 0.
+        CHECK(ctl.axil_write(FX1_CSI2_IP_VERSION + 2, 0u, 0xF) == R::Okay);
+        CHECK(ctl.axil_read(FX1_CSI2_IP_VERSION, v) == R::Okay);
+        CHECK_EQ(v, 0x00010200u);
+        CHECK(ctl.axil_read(FX1_CSI2_BUFFER_RELEASE, v) == R::Okay);
+        CHECK_EQ(v, 0u);
+        CHECK(ctl.axil_read(FX1_CSI2_CORE_CONFIG, v) == R::Okay);
+        CHECK_EQ(v & FX1_CSI2_CORE_CONFIG_WO_MASK, 0u);
+        // Reserved offset: OKAY, reads 0, write ignored.
+        CHECK(ctl.axil_write(0x1Cu, 0xFFFFFFFFu, 0xF) == R::Okay);
+        CHECK(ctl.axil_read(0x1Fu, v) == R::Okay);
+        CHECK_EQ(v, 0u);
+        // 0x100..0xFFF: DECERR, read data 0, no effect on the decoded register of the same low bits.
+        const uint32_t before = rd(FX1_CSI2_IRQ_ENABLE);
+        for (uint32_t a : {0x100u, 0x100u + FX1_CSI2_IRQ_ENABLE, 0xFFCu, 0xFFFu}) {
+            CHECK(ctl.axil_write(a, 0x00FFFFFFu, 0xF) == R::DecErr);
+            v = 0x12345678u;
+            CHECK(ctl.axil_read(a, v) == R::DecErr);
+            CHECK_EQ(v, 0u);
+        }
+        CHECK_EQ(rd(FX1_CSI2_IRQ_ENABLE), before);
+        // Read side effects reached through an aliased address: GSP pop (one per
+        // read, empty reads 0) and the TIMESTAMP_LO shadow.
+        CHECK(ctl.hw_gsp_push(0, 0x08, 0x1111));
+        CHECK(ctl.hw_gsp_push(1, 0x09, 0x2222));
+        CHECK(ctl.axil_read(FX1_CSI2_GENERIC_SHORT_PACKET + 1, v) == R::Okay);
+        CHECK_EQ(v, (0x1111u << FX1_CSI2_GENERIC_SHORT_PACKET_DATA_SHIFT) | 0x08u);
+        CHECK(ctl.axil_read(FX1_CSI2_GENERIC_SHORT_PACKET + 3, v) == R::Okay);
+        CHECK_EQ(v, (0x2222u << FX1_CSI2_GENERIC_SHORT_PACKET_DATA_SHIFT) |
+                        (1u << FX1_CSI2_GENERIC_SHORT_PACKET_VIRTUAL_CHANNEL_SHIFT) | 0x09u);
+        CHECK(ctl.axil_read(FX1_CSI2_GENERIC_SHORT_PACKET, v) == R::Okay);
+        CHECK_EQ(v, 0u);
+        ctl.hw_latch_timestamp_ns(0x7'0000'0009ull);
+        CHECK(ctl.axil_read(FX1_CSI2_TIMESTAMP_HI, v) == R::Okay);
+        const uint32_t hi_before = v;
+        CHECK(ctl.axil_read(FX1_CSI2_TIMESTAMP_LO + 2, v) == R::Okay);
+        CHECK_EQ(v, 9u);
+        CHECK(ctl.axil_read(FX1_CSI2_TIMESTAMP_HI + 1, v) == R::Okay);
+        CHECK_EQ(v, 7u);
+        CHECK(hi_before != 7u);
     }
 
     void irq_case() {
@@ -298,18 +376,37 @@ struct Tb : sc_core::sc_module {
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 1u << IRQ_BUF_DONE_OK);
         wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
         // W1C race (C02): an event at the same timestamp keeps the flag, before or after the write.
+        // V5.2 (MAS14 B1489/B1522): the write response is held until every bit
+        // written with 1 reads 0, at most IRQ_CLR_TIMEOUT = 16 lite_aclk cycles
+        // (VP lite_aclk 10 ns, D63): 160 ns when the set wins, nothing otherwise.
         wait(10, SC_NS);
         ctl.hw_raise_irq(IRQ_FRAME_DROPPED);
+        sc_time t = sc_core::sc_time_stamp();
         wr(FX1_CSI2_IRQ_STATUS, 1u << IRQ_FRAME_DROPPED);
+        CHECK(sc_core::sc_time_stamp() - t == sc_time(160, SC_NS));
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 1u << IRQ_FRAME_DROPPED);
         wait(10, SC_NS);
+        t = sc_core::sc_time_stamp();
         wr(FX1_CSI2_IRQ_STATUS, 1u << IRQ_FRAME_DROPPED);
+        CHECK(sc_core::sc_time_stamp() - t == sc_core::SC_ZERO_TIME);
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
         // Stale epoch (M13) and suppression during soft_reset (C08).
         const uint32_t old_epoch = ctl.epoch();
         wr(FX1_CSI2_CORE_CONFIG, 0x3);  // core_enable | soft_reset
         ctl.hw_raise_irq(IRQ_WC_CORRUPTION);
         wr(FX1_CSI2_CORE_CONFIG, 0x1);
+        ctl.hw_raise_irq(IRQ_WC_CORRUPTION, old_epoch);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
+        // V5.2 Reset Gate (MAS14 B1136/B1137): still blocked for RST_TAIL = 256
+        // sys_clk cycles (1.024 us) after soft_reset is released, recorded after.
+        ctl.hw_raise_irq(IRQ_WC_CORRUPTION);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
+        wait(1000, SC_NS);
+        ctl.hw_raise_irq(IRQ_WC_CORRUPTION);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);  // 1000 ns < 1024 ns
+        wait(30, SC_NS);
+        // Past the tail, an event of the old epoch is still never recorded (M13):
+        // the epoch check alone stops it here (V8.2 mutation stale_epoch).
         ctl.hw_raise_irq(IRQ_WC_CORRUPTION, old_epoch);
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
         ctl.hw_raise_irq(IRQ_WC_CORRUPTION);
@@ -370,25 +467,79 @@ struct Tb : sc_core::sc_module {
         CHECK_EQ(rd(FX1_CSI2_BUFFER_STATUS) & FX1_CSI2_BUFFER_STATUS_SP_FIFO_OVERFLOW_MASK, 0u);
     }
 
+    // V8 fixes from the traceability review (plan/evidence/csi2_v14_v8_20261130).
+    void v8_fixes() {
+        // TS_INCR check (B0227/R42): 250 MHz, and the MAS 224 MHz value whose
+        // period is not a whole number of ps; a mismatched value is refused.
+        CHECK(Csi2RxController::ts_incr_matches(sc_time(4, SC_NS), 0x04000000u));
+        const sc_time p224(1.0 / 224e6, SC_SEC);  // rounded to the time resolution of this binary
+        CHECK(Csi2RxController::ts_incr_matches(p224, 0x0476DB6Eu));
+        CHECK(!Csi2RxController::ts_incr_matches(p224, 0x04000000u));
+        CHECK(!Csi2RxController::ts_incr_matches(sc_time(4, SC_NS), 0u));
+        release_reset();
+        const uint32_t ovf = 1u << IRQ_BUFFER_OVERFLOW, meta = FX1_CSI2_BUFFER_STATUS_META_OVERFLOW_MASK,
+                       sp = FX1_CSI2_BUFFER_STATUS_SP_FIFO_OVERFLOW_MASK;
+        wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
+        // meta_overflow (RD!G121): IRQ 13 only on the first loss after a soft reset.
+        ctl.hw_meta_overflow();
+        CHECK(rd(FX1_CSI2_BUFFER_STATUS) & meta);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), ovf);
+        wait(10, SC_NS);  // a clear in the timestamp of the set loses to it (C02)
+        wr(FX1_CSI2_IRQ_STATUS, ovf);
+        ctl.hw_meta_overflow();
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);  // later losses: sticky only
+        wr(FX1_CSI2_CORE_CONFIG, 0x3);
+        wr(FX1_CSI2_CORE_CONFIG, 0x1);
+        CHECK_EQ(rd(FX1_CSI2_BUFFER_STATUS) & meta, 0u);
+        // sp_fifo_overflow sticky behind the Reset Gate (B1137 sp_ovf_g): a loss
+        // inside RST_TAIL leaves no trace, one after it does.
+        for (unsigned i = 0; i < 9; ++i) ctl.hw_gsp_push(0, 0x08, static_cast<uint16_t>(i));
+        CHECK_EQ(rd(FX1_CSI2_BUFFER_STATUS) & sp, 0u);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
+        wait(2, SC_US);
+        ctl.hw_gsp_push(0, 0x08, 99);
+        CHECK(rd(FX1_CSI2_BUFFER_STATUS) & sp);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), ovf);
+        ctl.hw_meta_overflow();  // first meta loss after that soft reset: IRQ 13 again (still set)
+        CHECK(rd(FX1_CSI2_BUFFER_STATUS) & meta);
+        // D17 / B1594: vc_exposure_map = 1 with the TPG enabled warns once.
+        const int w0 = sc_core::sc_report_handler::get_count("fx1/csi2/ctrl");
+        wr(FX1_CSI2_PROTOCOL_CONFIG, rd(FX1_CSI2_PROTOCOL_CONFIG) | FX1_CSI2_PROTOCOL_CONFIG_VC_EXPOSURE_MAP_MASK);
+        CHECK_EQ(sc_core::sc_report_handler::get_count("fx1/csi2/ctrl"), w0);  // TPG off: no warning
+        wr(FX1_CSI2_TPG_RESOLUTION, (8u << 16) | 32u);
+        wr(FX1_CSI2_TPG_CONTROL, FX1_CSI2_TPG_CONTROL_TPG_ENABLE_MASK);
+        CHECK_EQ(sc_core::sc_report_handler::get_count("fx1/csi2/ctrl"), w0 + 1);
+        wr(FX1_CSI2_TPG_CONTROL, FX1_CSI2_TPG_CONTROL_TPG_ENABLE_MASK);  // still both: not repeated
+        CHECK_EQ(sc_core::sc_report_handler::get_count("fx1/csi2/ctrl"), w0 + 1);
+        wr(FX1_CSI2_TPG_CONTROL, 0);
+    }
+
+    // Timestamp counter (B0923, migration D01): + TS_INCR per sys_clk edge from
+    // the reset release; integer ns = edges x 4 at 250 MHz (TS_INCR 0x0400_0000).
+    // Oracle: sys_clk edges on the k x 4 ns grid in (origin, now].
+    static uint32_t ts_oracle(sc_time origin, sc_time now) {
+        const uint64_t p = sc_time(4, SC_NS).value();
+        return static_cast<uint32_t>((now.value() / p - origin.value() / p) * 4u);
+    }
     void timestamp() {
         release_reset();
-        const sc_time t0 = sc_core::sc_time_stamp();  // counter origin = reset release
+        const sc_time origin = sc_core::sc_time_stamp() - sc_time(2, SC_US);  // counter origin = reset release (release_reset waits 2 us)
         wait(1234, SC_NS);
         ctl.hw_latch_timestamp();
         CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_HI), 0u);  // no LO read yet: last shadow
-        CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), 1234u + 1000u);  // release_reset waited 1 us after release
+        CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), ts_oracle(origin, sc_core::sc_time_stamp()));
         CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_HI), 0u);
-        (void)t0;
         wait(10, SC_NS);
         wr(FX1_CSI2_CORE_CONFIG, 0x3);
         wr(FX1_CSI2_CORE_CONFIG, 0x1);
         CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), 0u);  // latched context cleared (C10)
         ctl.hw_latch_timestamp();
-        CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), 2244u);  // counter survives soft_reset (C07)
+        CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), ts_oracle(origin, sc_core::sc_time_stamp()));  // survives soft_reset
         wr(FX1_CSI2_CORE_CONFIG, FX1_CSI2_CORE_CONFIG_FULL_RESET_MASK);
+        const sc_time origin2 = sc_core::sc_time_stamp();
         wait(1, SC_US);
         ctl.hw_latch_timestamp();
-        CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), 1000u);  // full_reset restarts the counter
+        CHECK_EQ(rd(FX1_CSI2_TIMESTAMP_LO), ts_oracle(origin2, sc_core::sc_time_stamp()));  // full_reset restarts it
     }
 
     void soft_reset_scope() {
@@ -426,24 +577,29 @@ struct Tb : sc_core::sc_module {
         ctl.hw_set_capture_in_flight(true);
         CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);
         wr(FX1_CSI2_CORE_CONFIG, 0x3);
+        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);  // the soft_reset level itself
         wait(50, SC_NS);
         wr(FX1_CSI2_CORE_CONFIG, 0x1);  // FW lowers soft_reset before the response returns
         CHECK(ctl.reset_drain_pending());
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
         CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);
         wait(500, SC_NS);
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);  // still draining
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
+        CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);  // reported by dma_busy
         ctl.hw_set_capture_in_flight(false);
         ctl.hw_drain_complete();
         CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);
         CHECK_EQ(rd(FX1_CSI2_DMA_STATUS) & busy, 0u);
         // Disable drain (M16/M17): core_enable 1 -> 0 with a capture in flight;
-        // the abort's finalisation event is recorded (not suppressed).
+        // the abort's finalisation event is recorded (not suppressed), once the
+        // RST_TAIL of the soft reset above has elapsed (V5.2).
+        wait(2, SC_US);
         wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
         ctl.hw_set_capture_in_flight(true);
         wr(FX1_CSI2_CORE_CONFIG, 0x0);
         CHECK(ctl.disable_drain_pending());
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
+        CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);  // reported by dma_busy
         wait(300, SC_NS);
         ctl.hw_raise_irq(IRQ_BUF_DONE_ERR);
         ctl.hw_set_capture_in_flight(false);
@@ -456,7 +612,7 @@ struct Tb : sc_core::sc_module {
     }
 
     // Review M2 F1: resetn must not drop the obligation to wait for writes
-    // already issued (M13); reset_in_progress / dma_busy stay 1 after the reset
+    // already issued (M13); dma_busy stays 1 (reset_in_progress no longer, V5.1) after the reset
     // pin and the PHY pulse are released, until the DMA reports completion.
     void reset_drain_resetn() {
         release_reset();
@@ -475,12 +631,14 @@ struct Tb : sc_core::sc_module {
         CHECK(ctl.epoch() != e0);
         CHECK(ctl.reset_drain_pending());
         CHECK(!ctl.phy_adapter().reset_pulse_active());
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
         CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);
+        wait(2, SC_US);  // past RST_TAIL: only the epoch check can stop the event below (V8.2)
         ctl.hw_raise_irq(IRQ_BUF_DONE_OK, e0);  // completion of the old epoch: never published
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
         wait(5, SC_US);
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);  // still waiting for the old write
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
+        CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);  // reported by dma_busy
         ctl.hw_set_capture_in_flight(false);
         ctl.hw_drain_complete();
         CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);
@@ -493,7 +651,8 @@ struct Tb : sc_core::sc_module {
         pulse_resetn();
         CHECK(ctl.epoch() != e0);
         CHECK(ctl.reset_drain_pending());
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
+        CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);  // reported by dma_busy
         ctl.hw_set_capture_in_flight(false);
         ctl.hw_drain_complete();
         CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);
@@ -505,7 +664,8 @@ struct Tb : sc_core::sc_module {
         pulse_resetn();
         CHECK(!ctl.disable_drain_pending());
         CHECK(ctl.reset_drain_pending());
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
+        CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);  // reported by dma_busy
         ctl.hw_raise_irq(IRQ_BUF_DONE_ERR, e0);
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), 0u);
         ctl.hw_set_capture_in_flight(false);
@@ -516,7 +676,7 @@ struct Tb : sc_core::sc_module {
         wr(FX1_CSI2_CORE_CONFIG, 0x1 | FX1_CSI2_CORE_CONFIG_FULL_RESET_MASK);
         wait(1, SC_US);
         CHECK(!ctl.phy_adapter().reset_pulse_active());
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);  // V5.1: the drain is not a reset (B1497)
         CHECK(rd(FX1_CSI2_DMA_STATUS) & busy);
         ctl.hw_set_capture_in_flight(false);
         ctl.hw_drain_complete();
@@ -538,16 +698,38 @@ struct Tb : sc_core::sc_module {
         for (uint32_t off : wb_offsets()) CHECK_EQ(rd(off) & ~live_phy_mask(off), wb_reset(off) & ~live_phy_mask(off));
     }
 
+    // BUFFER_RELEASE drives the Buffer FSM (MAS14 Table 6-76): ST_SW_* -> ST_FREE
+    // at the next sys_clk edge; ignored for a buffer software does not own
+    // (B1411). Buffers made SW_OWNED_ERROR by real captures: no DDR is bound,
+    // every write answers DECERR (err_frame_policy reset value 1).
     void ownership() {
         release_reset();
         wr(FX1_CSI2_BUFFER_RELEASE, 0x3);  // both HW_OWNED: no effect
         CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0u);
-        ctl.hw_set_buffer(0, BufState::SwOwnedValid, 1);
-        ctl.hw_set_buffer(1, BufState::SwOwnedError, 2);
+        wr(FX1_CSI2_DMA_BUFFER0_ADDR, 0x80000000u);
+        wr(FX1_CSI2_DMA_BUFFER1_ADDR, 0x80100000u);
+        wr(FX1_CSI2_DMA_BUFFER_SIZE, 0x1000u);
+        wr(FX1_CSI2_META_AREA_SIZE, 0x80u);
+        wr(FX1_CSI2_LINE_PITCH, 40u | (8u << FX1_CSI2_LINE_PITCH_LINE_PADDING_SHIFT));
+        wr(FX1_CSI2_STREAM_CONFIG, 0);
+        wr(FX1_CSI2_DMA_CONTROL, FX1_CSI2_DMA_CONTROL_DMA_ENABLE_MASK | FX1_CSI2_DMA_CONTROL_DMA_START_MASK |
+                                     FX1_CSI2_DMA_CONTROL_ERR_FRAME_POLICY_MASK);
+        wr(FX1_CSI2_TPG_RESOLUTION, (8u << 16) | 32u);
+        for (unsigned f = 0; f < 2; ++f) {
+            wr(FX1_CSI2_TPG_CONTROL, FX1_CSI2_TPG_CONTROL_TPG_ENABLE_MASK | FX1_CSI2_TPG_CONTROL_TPG_PIXEL_FORMAT_MASK);
+            wait(40, SC_NS);
+            wr(FX1_CSI2_TPG_CONTROL, 0);
+            CHECK(poll(FX1_CSI2_FRAME_COUNT, ~0u, f + 1, sc_time(100, SC_NS), 400));  // the frame has ended
+            CHECK(poll(FX1_CSI2_BUFFER_OWNERSHIP, 0x3u << (2 * f), 0x2u << (2 * f), sc_time(100, SC_NS), 200));
+        }
+        CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0xAu);  // both SW_OWNED_ERROR
         wr(FX1_CSI2_BUFFER_RELEASE, 0x2);
-        CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0x1u);
+        CHECK(poll(FX1_CSI2_BUFFER_OWNERSHIP, 0xFu, 0x2u, sc_time(10, SC_NS), 20));  // buffer 1 freed, 0 kept
+        wr(FX1_CSI2_BUFFER_RELEASE, 0x2);  // HW_OWNED now: ignored
+        wait(50, SC_NS);
+        CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0x2u);
         wr(FX1_CSI2_BUFFER_RELEASE, 0x1);
-        CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0u);
+        CHECK(poll(FX1_CSI2_BUFFER_OWNERSHIP, 0xFu, 0u, sc_time(10, SC_NS), 20));
         CHECK_EQ(rd(FX1_CSI2_BUFFER_RELEASE), 0u);  // WO reads 0
     }
 
@@ -630,8 +812,10 @@ struct Tb : sc_core::sc_module {
     void run() {
         const std::map<std::string, std::function<void()>> cases = {
             {"csr_reset", [this] { csr_reset(); }},       {"csr_access", [this] { csr_access(); }},
-            {"csr_partial", [this] { csr_partial(); }},   {"csr_reserved", [this] { csr_reserved(); }},
+            {"csr_partial", [this] { csr_partial(); }},   {"axil_boundary", [this] { axil_boundary(); }},
+            {"csr_reserved", [this] { csr_reserved(); }},
             {"irq", [this] { irq_case(); }},              {"counters", [this] { counters(); }},
+            {"v8_fixes", [this] { v8_fixes(); }},
             {"gsp", [this] { gsp(); }},                   {"timestamp", [this] { timestamp(); }},
             {"soft_reset_scope", [this] { soft_reset_scope(); }}, {"reset_drain", [this] { reset_drain(); }},
             {"reset_drain_resetn", [this] { reset_drain_resetn(); }},

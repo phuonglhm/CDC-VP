@@ -24,7 +24,10 @@
 #define H CAM_ISP_TPG_H
 #define FRAMES 2u
 #define SIDE_SIZE 0x1000000u
-#define TPG_SIDE(i) (FX1_FW_RAW_BUF_BASE + (i) * SIDE_SIZE)
+/* IP 1.2.0: one side spans 2 x (R + M) (MAS14 Table 6-74); side 1 after it,
+ * 4 KiB aligned (ABI V0.4). */
+#define TPG_SIDE_SPAN 0x2001000u
+#define TPG_SIDE(i) (FX1_FW_RAW_BUF_BASE + (i) * TPG_SIDE_SPAN)
 #define TPG_Y(i) (FX1_FW_YUV_BUF_BASE + (i) * 0x1400000u)
 #define TPG_UV(i) (TPG_Y(i) + 0xC00000u)
 #define CAM_TPG_REC (FX1_FW_SHARED_BASE + 0x800000u) /* magic, frames, then per frame: output, y, uv, capture */

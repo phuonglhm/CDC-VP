@@ -1,6 +1,6 @@
 // VP-only bandwidth-measurement recorder (fx1_soc --bw-report FILE; plan
 // CSI_ISP_BW1, design reviewed 2026-11-27). Not a model of the SoC: it only
-// listens. Every event is one JSON object per line ("fx1-bw/1"):
+// listens. Every event is one JSON object per line ("fx1-bw/2"; /2 adds dma.axid):
 //
 //   header      schema, build identity, time resolution, clocks, options
 //   mark        START / STOP of a measurement window (SIM_CTRL BW_MARK), or an error
@@ -12,7 +12,9 @@
 //               and payload bytes whose time lies in [effective START, effective
 //               STOP); written once simulation time has passed the effective STOP
 //               (or at the end of the run, `drained` 0)
-//   dma         one DMA transaction: issue (ID, master, R/W, address, bytes) and
+//   dma         one DMA transaction: issue (ID, master, R/W, address, bytes; for
+//               MIPI_DMA also `axid`, the AXI ID {stream, buffer} of IP 1.2.0:
+//               0 / 1 RAW of buffer 0 / 1, 2 / 3 metadata of buffer 0 / 1) and
 //               response (ID, ok), each at its effective time; responses may be
 //               written before earlier-timed events: order by `t`, not by line
 //   isp_admit / isp_drop  ingress admission of a capture (seq -> TAG) or not
@@ -50,7 +52,7 @@ class BwRecorder final : public DmaEventSink, public cdc::components::fx1_isp::o
 public:
     // Reads DDR at a global address without bus traffic (backdoor), for the NV12 dump.
     using ddr_reader = std::function<void(std::uint64_t address, std::uint8_t* data, std::size_t length)>;
-    static constexpr const char* kSchema = "fx1-bw/1";
+    static constexpr const char* kSchema = "fx1-bw/2";  // /2: dma.axid (V7.2)
     static constexpr const char* kMasters[3] = {"MIPI_DMA", "ISP_IDMA", "ISP_ODMA"};
 
     BwRecorder(const std::string& path, std::string dump_dir, ddr_reader read)
@@ -240,7 +242,9 @@ public:
         std::ostringstream o;
         o << "{\"ev\":\"dma\",\"ph\":\"issue\",\"m\":" << q(kMasters[i.master]) << ",\"id\":" << i.id
           << ",\"w\":" << (i.write ? 1 : 0) << ",\"a\":" << hex(i.address) << ",\"n\":" << i.bytes
-          << ",\"be\":" << (i.byte_enable ? 1 : 0) << ",\"t\":" << ticks(i.when) << '}';
+          << ",\"be\":" << (i.byte_enable ? 1 : 0);
+        if (i.axi_id >= 0) o << ",\"axid\":" << i.axi_id;  // MIPI_DMA: {stream, buffer}
+        o << ",\"t\":" << ticks(i.when) << '}';
         line(o.str());
         ++dma_issued_;
     }

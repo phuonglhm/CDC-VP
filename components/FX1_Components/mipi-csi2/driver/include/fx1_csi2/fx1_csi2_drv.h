@@ -31,11 +31,13 @@ extern "C" {
 #define FX1_CSI2_ENODEV (-3)    /* IP_VERSION does not match the supported revision */
 #define FX1_CSI2_ENODATA (-4)   /* nothing to report (empty FIFO) */
 #define FX1_CSI2_ESTATE (-5)    /* call not allowed in the current driver state */
-#define FX1_CSI2_ENOCLK (-6)    /* soft reset done in the system domain only: the byte clock is not
-                                 * running, Lane Management keeps its state until its next edge (C20);
-                                 * use fx1_csi2_full_reset() if that state matters */
+#define FX1_CSI2_ENOCLK (-6)    /* soft reset done in the system domain only: the byte clock was not
+                                 * running, so Lane Management was not reset and keeps its state and
+                                 * status (CSR14 RD!G8, D53); use fx1_csi2_full_reset() if it matters */
+#define FX1_CSI2_ELANES (-7)    /* wait_stream_ready: the HS clock runs but PROTOCOL_CONFIG.
+                                 * active_lanes_applied never equalled active_lanes within the budget */
 
-#define FX1_CSI2_SUPPORTED_VERSION 0x00010100u /* D01: workbook v1.4 revision */
+#define FX1_CSI2_SUPPORTED_VERSION 0x00010200u /* IP 1.2.0 (CSR14 workbook, D43: exact match) */
 
 typedef struct fx1_csi2_hal {
     uint32_t (*read32)(void *ctx, uint32_t offset);            /* offset from the CSI-2 CSR base */
@@ -64,9 +66,15 @@ typedef struct fx1_csi2_status {
 int fx1_csi2_probe(fx1_csi2_dev *dev, const fx1_csi2_hal *hal);
 
 /* Resets; each returns once CORE_STATUS.reset_in_progress reads 0 (M17).
- * soft_reset: datapath, configuration kept. reset_in_progress covers the
- * byte-clock domain while the clock lane is in HS (C20); with the byte clock
- * stopped the call returns FX1_CSI2_ENOCLK (MAS: check cl_rxclkactivehs). */
+ * soft_reset: datapath, configuration kept; holds the level for 1 us, then
+ * also waits for DMA_STATUS.dma_busy = 0 (the writes in flight of a buffer
+ * being written, B1637/B1641) and clears IRQ_STATUS after RST_TAIL (B1610);
+ * one timeout_us budget for the hold, both waits and the tail (a budget below
+ * 1 us shortens the hold). With the byte clock stopped when it
+ * was issued the call returns FX1_CSI2_ENOCLK. Software then reads
+ * BUFFER_OWNERSHIP (B1644).
+ * full_reset: refused with FX1_CSI2_ESTATE while DMA_STATUS.dma_busy = 1
+ * (writes in flight would be abandoned, B1644). */
 int fx1_csi2_soft_reset(fx1_csi2_dev *dev, uint32_t timeout_us);
 int fx1_csi2_full_reset(fx1_csi2_dev *dev, uint32_t timeout_us);  /* D-PHY + datapath + registers */
 int fx1_csi2_phy_reset(fx1_csi2_dev *dev, uint32_t timeout_us);   /* D-PHY reset pulse only */
@@ -78,6 +86,23 @@ int fx1_csi2_phy_reset(fx1_csi2_dev *dev, uint32_t timeout_us);   /* D-PHY reset
 int fx1_csi2_phy_start(fx1_csi2_dev *dev, unsigned lanes, uint32_t timeout_us);
 /* phy_enable = 0: PHY held in shutdown (P09). */
 int fx1_csi2_phy_stop(fx1_csi2_dev *dev);
+
+/* MAS initial sequence step 13 (MAS14 B1592, B0317), after the sensor has been
+ * told to stream (step 12): polls PHY_STATUS.cl_rxclkactivehs until it reads 1,
+ * then confirms that PROTOCOL_CONFIG.active_lanes_applied equals the
+ * active_lanes written by fx1_csi2_phy_start(). Lane Management adopts
+ * active_lanes only once the byte clock runs (B0384) and the read-back crosses
+ * a clock domain (B0237, B1500), so the comparison is repeated within what is
+ * left of the budget. One timeout_us budget for both. With a non-continuous
+ * clock lane the HS clock runs only during bursts and the first one can come a
+ * frame period after stream-on: the caller's budget must cover the frame
+ * period plus the sensor's start-up, not a fixed value. The clock is polled
+ * every microsecond whatever poll_us (a burst can be short).
+ * FX1_CSI2_OK: confirmed. FX1_CSI2_ETIMEDOUT: no HS clock seen.
+ * FX1_CSI2_ELANES: HS clock seen, lane count not confirmed.
+ * FX1_CSI2_ESTATE: no PHY started by fx1_csi2_phy_start(). Not for the Test
+ * Pattern Generator (B1594: steps 12 and 13 are not required). */
+int fx1_csi2_wait_stream_ready(fx1_csi2_dev *dev, uint32_t timeout_us);
 
 int fx1_csi2_core_enable(fx1_csi2_dev *dev, int enable);
 
@@ -96,17 +121,64 @@ int fx1_csi2_gsp_pop(fx1_csi2_dev *dev, uint8_t *vc, uint8_t *dt, uint16_t *data
 
 /* ---- RAW DMA (M4b) ----------------------------------------------------------- */
 
+/* One buffer (ping-pong side) of IP 1.2.0, MAS14 Table 6-74: from its base,
+ * RAW ch0 [B, B+R), RAW ch1 [B+R, B+2R), metadata ch0 [B+2R, B+2R+M) and
+ * metadata ch1 [B+2R+M, B+2R+2M), R = size, M = meta_area_size: one buffer
+ * spans 2 x (R + M) bytes; the ch1 regions are reserved also with a
+ * single-exposure sensor. Within a metadata area: record at 0x00 (36 bytes),
+ * software 3A fields 0x28..0x5F, reserved 0x60..0x7F, embedded payload from
+ * 0x80. Initialise with designated initializers: fields may be added. */
 typedef struct fx1_csi2_dma_cfg {
-    uint32_t base[2];          /* ping-pong sides, multiples of 8 (M04) */
-    uint32_t size;             /* bytes of one side (M05) */
+    uint32_t base[2];          /* buffer bases, multiples of 8 (64 recommended, ABI V0.4) */
+    uint32_t size;             /* DMA_BUFFER_SIZE: RAW region of one channel, multiple of 8 */
+    uint32_t meta_area_size;   /* META_AREA_SIZE: >= 0x80 + largest embedded payload, multiple of 8 */
     uint16_t bytes_per_line;   /* line as produced: RAW16 2W, RAW10 5W/4, RAW12 3W/2 (M03) */
     uint8_t line_padding;      /* bytes_per_line + line_padding: multiple of 8 (M02, M04) */
-    uint8_t max_burst_len;     /* beats - 1 (D03); 0 gives single-beat bursts (M20): use 255 */
+    uint8_t max_burst_len;     /* beats - 1 (AWLEN); reset 255 */
     uint8_t qos, prot;         /* AWQOS, AWPROT (not observable on the FX1 bus, M14) */
-    uint8_t max_outstanding;   /* stored; the VP issues one write at a time (P03) */
     uint8_t raw16;             /* 1: RAW16 right-aligned (M01), 0: packed RAW10/RAW12 */
     uint8_t release_on_error;  /* err_frame_policy: 1 release with error, 0 discard and rewind (M07) */
 } fx1_csi2_dma_cfg;
+
+/* META_AREA_SIZE for a largest embedded payload of `emb_bytes` per frame:
+ * 0x80 + emb_bytes rounded up to 64 (ABI V0.4: a record never crosses 4 KiB). */
+#define FX1_CSI2_META_AREA_MIN 0x80u
+uint32_t fx1_csi2_meta_area_size(uint32_t emb_bytes);
+/* Bytes one buffer occupies: 2 x (size + meta_area_size), 64-bit. */
+uint64_t fx1_csi2_buffer_span(uint32_t size, uint32_t meta_area_size);
+
+/* Metadata record of one channel of a capture (IP 1.2.0, MAS14 Tables
+ * 6-47..6-49, ABI V0.4 §3): nine 32-bit words at offset
+ * fx1_csi2_meta_offset() from the buffer base, written by the DMA before the
+ * buffer becomes SW_OWNED_VALID / SW_OWNED_ERROR. Bytes 0x24 .. 0x7F of the
+ * area are never written; embedded data follows from 0x80. */
+#define FX1_CSI2_META_RECORD_WORDS 9u
+#define FX1_CSI2_META_VERSION 0x01u
+#define FX1_CSI2_META_ERR_ABORTED 0x01u         /* capture dropped or aborted */
+#define FX1_CSI2_META_ERR_FNUM 0x02u            /* frame number sequence error */
+#define FX1_CSI2_META_ERR_WIDTH 0x04u           /* byte_count != EXPECTED_RESOLUTION width */
+#define FX1_CSI2_META_ERR_HEIGHT 0x08u          /* line_count != EXPECTED_RESOLUTION height */
+#define FX1_CSI2_META_ERR_META_OVERFLOW 0x10u   /* embedded data exceeded the metadata area */
+typedef struct fx1_csi2_meta {
+    uint8_t version;        /* word 0 [7:0]: FX1_CSI2_META_VERSION */
+    uint8_t vc;             /* word 0 [9:8] */
+    uint8_t err_summary;    /* word 0 [20:16]: FX1_CSI2_META_ERR_* */
+    uint16_t frame_id;      /* word 1 [13:0]: the capture's FRAME_ID */
+    uint64_t timestamp_ns;  /* words 2, 3: lead Frame Start, integer ns */
+    uint32_t record_id;     /* word 4: METADATA_RECORD_ID at capture open */
+    uint16_t byte_count;    /* word 5 [15:0]: bytes of one image line */
+    uint16_t line_count;    /* word 5 [31:16] */
+    uint16_t emb_word_count; /* word 6 [15:0] */
+    uint8_t emb_line_count; /* word 6 [23:16] */
+    uint8_t data_type;      /* word 6 [29:24] */
+    uint32_t extract[2];    /* words 7, 8: EMB_EXTRACT slots */
+} fx1_csi2_meta;
+/* Offset of channel vc's record from a buffer base: 2 x size + vc x
+ * meta_area_size (bits 2:0 of both ignored, as the hardware does). */
+uint32_t fx1_csi2_meta_offset(uint32_t size, uint32_t meta_area_size, unsigned vc);
+/* Decodes the record at `rec` (nine words; the caller makes the DMA's writes
+ * visible first). FX1_CSI2_ENODATA: not a version-1 record (never written). */
+int fx1_csi2_meta_read(const volatile void *rec, fx1_csi2_meta *out);
 
 typedef enum fx1_csi2_buf_state {
     FX1_CSI2_BUF_HW_OWNED = 0,
@@ -129,9 +201,11 @@ typedef struct fx1_csi2_dma_fault {
 
 /* Programs the DMA with the DMA path stopped and idle: ESTATE when
  * DMA_CONTROL.dma_enable is set or DMA_STATUS.dma_busy reads 1 (M09: the
- * format is changed only then). EINVAL for a layout the hardware would refuse
- * or fault on: misaligned base or stride, bytes_per_line 0, a side smaller than
- * one line, a side that wraps above 4 GiB. Leaves dma_enable = dma_start = 0. */
+ * format is changed only then). EINVAL for a layout the hardware would
+ * truncate or fault on: base, size, meta_area_size or stride not multiples of
+ * 8 (the hardware ignores bits 2:0), meta_area_size below 0x80, bytes_per_line
+ * 0, a RAW region smaller than one line, a buffer whose 2 x (R + M) span
+ * passes 4 GiB, two buffers that overlap. Leaves dma_enable = dma_start = 0. */
 int fx1_csi2_dma_config(fx1_csi2_dev *dev, const fx1_csi2_dma_cfg *cfg);
 /* dma_enable = dma_start = 1: captures that open from now on are claimed. */
 int fx1_csi2_dma_start(fx1_csi2_dev *dev);
@@ -155,6 +229,11 @@ int fx1_csi2_get_dma_fault(fx1_csi2_dev *dev, fx1_csi2_dma_fault *fault);
  * format; from disabled, a new format is written before the enable. Whether
  * the stream pipeline has drained before a restart is the caller's flow. */
 int fx1_csi2_stream_config(fx1_csi2_dev *dev, int enable, int raw16);
+/* STREAM_CONFIG.stream_follow_dma_drop (bit 2, MAS14 B1306/B1310): 1 = a
+ * capture the DMA drops (no free buffer) is also skipped whole on the stream
+ * path; 0 (reset) = the stream path delivers it. Read by Control FSM at the
+ * drop, so it may be changed at any time; the other bits are kept. */
+int fx1_csi2_stream_follow_dma_drop(fx1_csi2_dev *dev, int follow);
 
 #ifdef __cplusplus
 }

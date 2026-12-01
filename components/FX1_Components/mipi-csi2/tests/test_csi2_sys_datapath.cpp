@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <map>
@@ -341,6 +342,35 @@ FbRun run_fb(const FbConfig& cfg, const std::vector<PxBeat>& in, std::function<b
     return r;
 }
 
+// V4.4, B0849: fb_overflow = (stream_wr && stream_fifo_full) || (...), full
+// being the state at the start of the cycle. The almost-full margin is
+// bypassed on purpose (takes regardless of fb_ready): a write into a full
+// FIFO is lost and pulses fb_overflow even when the head is popped on the
+// same edge; a write one entry below full is accepted.
+void fb_overflow_edge() {
+    FormatBridge fb(2, 8);
+    fb.reset();
+    FbConfig cfg;
+    cfg.axis_enable = true;
+    cfg.stream_raw16 = true;  // RAW16: one 8-byte beat per 4-pixel take
+    PxBeat p;
+    p.count = 4;
+    p.sol = true;
+    p.px = {1, 2, 3, 4};
+    CHECK(!fb.clock(cfg, &p, false, false));
+    p.sol = false;
+    p.px = {5, 6, 7, 8};
+    CHECK(!fb.clock(cfg, &p, false, false));
+    CHECK_EQ(fb.stream_count(), 2u);  // full
+    CHECK(!fb.ready(cfg));
+    p.px = {9, 9, 9, 9};
+    CHECK(fb.clock(cfg, &p, true, false));  // pop and write on one edge: the write is lost
+    CHECK_EQ(fb.stream_count(), 1u);
+    CHECK_EQ(fb.stream_head().data & 0xFFFF, 5u);  // the second beat, not the lost {9, ...}
+    CHECK(!fb.clock(cfg, &p, false, false));  // one free entry: accepted
+    CHECK_EQ(fb.stream_count(), 2u);
+}
+
 // Expected 64-bit beats of one line from its bytes (byte 0 in bits 7:0).
 std::vector<OutBeat> expect_beats(const Bytes& b, bool sof, bool with_sol) {
     std::vector<OutBeat> v;
@@ -557,14 +587,18 @@ void axis_abort() {
 
 // Independent oracle of the TPG pattern (MAS 6.5, D11): band = min(7, coord / base),
 // colour bars of Table 625, RGGB sites.
-uint16_t tpg_oracle(unsigned x, unsigned y, unsigned w, unsigned h, bool horizontal, bool raw10) {
+// cfa (TPG_CONTROL.tpg_cfa_order, 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR): the R site
+// of the 2x2 cell is at column parity cfa[0] and row parity cfa[1], the B site
+// at the opposite corner, G on the other two (MAS14 B0581).
+uint16_t tpg_oracle(unsigned x, unsigned y, unsigned w, unsigned h, bool horizontal, bool raw10, unsigned cfa = 0) {
     static const bool R[8] = {1, 1, 0, 0, 1, 1, 0, 0}, G[8] = {1, 1, 1, 1, 0, 0, 0, 0}, B[8] = {1, 0, 1, 0, 1, 0, 1, 0};
     const unsigned base = horizontal ? (h >> 3) : (w >> 3);
     const unsigned coord = horizontal ? y : x;
     const unsigned band = std::min(7u, coord / base);
     bool on;
-    if (y % 2 == 0 && x % 2 == 0) on = R[band];
-    else if (y % 2 == 1 && x % 2 == 1) on = B[band];
+    const unsigned rx = cfa & 1u, ry = cfa >> 1 & 1u;
+    if (x % 2 == rx && y % 2 == ry) on = R[band];
+    else if (x % 2 != rx && y % 2 != ry) on = B[band];
     else on = G[band];
     return on ? (raw10 ? 0x3FF : 0xFFF) : 0;
 }
@@ -573,7 +607,192 @@ struct TpgCapture {
     std::vector<Pixels> lines;
     std::vector<uint64_t> fs_cycles;
     unsigned fe = 0, eof = 0, sof_flags = 0;
+    std::vector<uint8_t> line_vc, fs_vc, fe_vc;  // px_vc_tag per line; tpg_fvc of fs / fe
+    std::vector<size_t> eof_line;                // lines captured when tpg_eof fired
 };
+
+// V4.2 / V4.3 bench for the AXI4-Stream Master: a source of fbs beats and the
+// beats handshaked at the ISP side, recorded raw (abort beats included).
+struct AmBench {
+    AxisMaster m;
+    std::deque<OutBeat> src;
+    std::vector<AxisBeat> got;
+    std::function<bool(uint64_t)> ready = [](uint64_t) { return true; };
+    uint64_t cyc = 0;
+    bool map = false, enable = true;
+    AmBench() { m.reset(); }
+    void line(uint8_t vc, bool sof, uint8_t fill, unsigned n = 16) {
+        for (auto o : expect_beats(Bytes(n, fill), sof, false)) {
+            o.vc = vc;
+            src.push_back(o);
+        }
+    }
+    void step(bool abort = false, uint8_t mask = 0, bool skip = false, uint8_t skip_mask = 0) {
+        const bool tready = ready(cyc++);
+        if (m.tvalid() && tready) got.push_back(m.beat());
+        const bool v = !src.empty();
+        const OutBeat head = v ? src.front() : OutBeat{};
+        if (m.clock(tready, v, head, abort, mask, enable, skip, skip_mask, map)) src.pop_front();
+    }
+    void run(unsigned n) {
+        for (unsigned i = 0; i < n; ++i) step();
+    }
+    // Lines delivered: {tid, first fill byte (0 for an abort beat), sof, abort}.
+    struct L {
+        uint8_t tid, fill;
+        bool sof, abort;
+        bool operator==(const L& o) const { return tid == o.tid && fill == o.fill && sof == o.sof && abort == o.abort; }
+    };
+    std::vector<L> lines() const {
+        std::vector<L> v;
+        bool open = false;
+        for (const AxisBeat& b : got) {
+            const bool ab = b.tkeep == 0;
+            if (!open) v.push_back({b.tid, ab ? uint8_t(0) : uint8_t(b.tdata & 0xFF), (b.tuser & 1) != 0, ab});
+            else if (ab) v.back().abort = true;
+            open = !b.tlast;
+        }
+        return v;
+    }
+};
+
+// Table 668: TID = fbs_vc_tag with the vc_exposure_map swap; Short behind Long.
+void axis_tid_map() {
+    CHECK_EQ(AxisMaster::map_tid(0, false), 0u);
+    CHECK_EQ(AxisMaster::map_tid(1, false), 1u);
+    CHECK_EQ(AxisMaster::map_tid(0, true), 1u);
+    CHECK_EQ(AxisMaster::map_tid(1, true), 0u);
+    CHECK_EQ(AxisMaster::map_tid(2, true), 3u);
+    CHECK_EQ(AxisMaster::map_tid(3, true), 2u);
+    for (const bool map : {false, true}) {
+        AmBench b;
+        b.map = map;
+        const uint8_t lv = map ? 1 : 0, sv = map ? 0 : 1;  // Long / Short channel
+        b.line(lv, true, 0x10);
+        b.line(sv, true, 0x20);
+        b.line(lv, false, 0x11);
+        b.line(sv, false, 0x21);
+        b.run(40);
+        using L = AmBench::L;
+        CHECK(b.lines() == (std::vector<L>{{0, 0x10, true, false}, {1, 0x20, true, false}, {0, 0x11, false, false},
+                                           {1, 0x21, false, false}}));
+        CHECK_EQ(b.m.line_tid(), 1u);  // TID of the last accepted beat
+    }
+}
+
+// B1289: after an abort the Long exposure passes from its next Frame Start;
+// the Short exposure only from a Frame Start at which the Long one passes, so
+// no Short frame reaches the ISP without the Long frame of its capture.
+void axis_gate_short() {
+    using L = AmBench::L;
+    AmBench b;
+    b.step(true, 0x3);  // abort with nothing open: one null beat per exposure
+    b.run(6);
+    CHECK(b.m.state() == AxisMaster::State::Passthrough);
+    CHECK((b.m.pass() == std::array<bool, 2>{false, false}));
+    b.got.clear();
+    b.line(1, true, 0x20);   // orphan Short frame: discarded
+    b.line(1, false, 0x21);
+    b.line(0, true, 0x10);   // Long Frame Start: passes
+    b.line(1, true, 0x30);   // its Short Frame Start: passes behind the Long one
+    b.run(60);
+    CHECK(b.lines() == (std::vector<L>{{0, 0x10, true, false}, {1, 0x30, true, false}}));
+}
+
+// B1274: the abort beats close the open line first (TID = line_tid), then one
+// per remaining mask bit in ascending TID order; a request during the
+// sequence is ORed into it (B1283).
+void axis_abort_order() {
+    for (const uint8_t open_vc : {0, 1}) {
+        AmBench b;
+        b.line(0, true, 0x10, 64);  // 8 beats per line
+        b.line(1, true, 0x20, 64);
+        if (open_vc == 0) b.line(0, false, 0x11, 64);
+        b.run(open_vc == 0 ? 19 : 11);  // the last line (of open_vc) partly accepted
+        CHECK(b.m.line_open());
+        CHECK_EQ(b.m.line_tid(), open_vc);
+        b.step(true, 0x3);
+        b.run(30);
+        const auto v = b.lines();
+        CHECK(!v.empty() && v.back().abort);
+        std::vector<uint8_t> tids;
+        for (const AxisBeat& x : b.got)
+            if (x.tkeep == 0) tids.push_back(x.tid);
+        CHECK(tids == (open_vc == 0 ? std::vector<uint8_t>{0, 1} : std::vector<uint8_t>{1, 0}));
+    }
+    {  // re-assertion while the ISP stalls in DRAIN: the second mask is ORed in
+        AmBench b;
+        bool stall = false;
+        b.ready = [&stall](uint64_t) { return !stall; };
+        b.line(0, true, 0x10);
+        b.run(1);
+        stall = true;
+        b.run(2);
+        b.step(true, 0x1);
+        CHECK(b.m.state() == AxisMaster::State::Drain);
+        b.step(true, 0x2);
+        stall = false;
+        b.run(20);
+        std::vector<uint8_t> tids;
+        for (const AxisBeat& x : b.got)
+            if (x.tkeep == 0) tids.push_back(x.tid);
+        CHECK(tids == (std::vector<uint8_t>{0, 1}));
+        CHECK(b.m.quiescent());
+    }
+}
+
+// B1288 / B1290: asm_skip_req with bit 0 discards the next whole Long frame and,
+// through the pass rule, its Short frame; the frame in flight is not cut. A
+// request in the cycle the Long SOF beat is taken arms the following frame.
+void axis_skip() {
+    using L = AmBench::L;
+    {
+        AmBench b;
+        b.line(0, true, 0x10);
+        b.run(1);  // Long frame 1 in flight
+        b.step(false, 0, true, 0x1);
+        CHECK(b.m.skip_arm()[0] && !b.m.skip_arm()[1]);
+        b.line(1, true, 0x20);   // Short of capture 1: passes
+        b.line(0, false, 0x11);  // rest of Long 1: passes
+        b.line(0, true, 0x30);   // Long 2: skipped whole
+        b.line(0, false, 0x31);
+        b.line(1, true, 0x40);   // Short 2: behind a skipped Long, discarded
+        b.line(0, true, 0x50);   // Long 3: passes
+        b.line(1, true, 0x60);
+        b.run(120);
+        CHECK(b.lines() == (std::vector<L>{{0, 0x10, true, false}, {1, 0x20, true, false}, {0, 0x11, false, false},
+                                           {0, 0x50, true, false}, {1, 0x60, true, false}}));
+        CHECK(!b.m.skip_arm()[0]);
+        std::size_t aborts = 0;
+        for (const AxisBeat& x : b.got) aborts += x.tkeep == 0;
+        CHECK_EQ(aborts, 0u);  // a skip sends no abort beat
+    }
+    {  // the request in the cycle of the Long SOF beat: that frame passes, the next is skipped
+        AmBench b;
+        b.line(0, true, 0x10);
+        b.step(false, 0, true, 0x1);
+        b.line(0, true, 0x20);
+        b.line(0, true, 0x30);
+        b.run(60);
+        CHECK(b.lines() == (std::vector<L>{{0, 0x10, true, false}, {0, 0x30, true, false}}));
+    }
+}
+
+// D20: the gate is closed while axis_enable = 0 and opens at the next Long
+// Frame Start, so a stream enabled inside a frame never delivers its tail.
+void axis_enable_gate() {
+    using L = AmBench::L;
+    AmBench b;
+    b.enable = false;
+    b.line(0, true, 0x10);
+    b.run(1);  // the SOF beat taken while disabled
+    b.enable = true;
+    b.line(0, false, 0x11);  // tail of that frame: not delivered
+    b.line(1, true, 0x20);   // its Short: not delivered (Long not passing)
+    b.line(0, true, 0x30);
+    b.run(60);
+    CHECK(b.lines() == (std::vector<L>{{0, 0x30, true, false}}));
+}
 
 void tpg_run(TestPatternGenerator& g, TpgConfig& cfg, uint64_t cycles, TpgCapture& cap,
              std::function<bool(uint64_t)> ready = nullptr, uint64_t c0 = 0) {
@@ -581,19 +800,28 @@ void tpg_run(TestPatternGenerator& g, TpgConfig& cfg, uint64_t cycles, TpgCaptur
         const bool r = ready ? ready(c) : true;
         if (g.px_valid() && r) {
             const PxBeat p = g.px();
-            if (p.sol) cap.lines.emplace_back();
+            if (p.sol) {
+                cap.lines.emplace_back();
+                cap.line_vc.push_back(p.vc);
+            }
             cap.sof_flags += p.sof;
             for (unsigned i = 0; i < 4; ++i) cap.lines.back().push_back(p.px[i]);
             CHECK_EQ(p.count, 4u);
         }
         const auto ev = g.clock(cfg, true, r, true);
-        if (ev.fs) cap.fs_cycles.push_back(c);
+        if (ev.fs) {
+            cap.fs_cycles.push_back(c);
+            cap.fs_vc.push_back(ev.fvc);
+        }
+        if (ev.fe) cap.fe_vc.push_back(ev.fvc);
+        if (ev.eof) cap.eof_line.push_back(cap.lines.size());
         cap.fe += ev.fe;
         cap.eof += ev.eof;
     }
 }
 
 void tpg_pattern() {
+    for (unsigned cfa = 0; cfa < 4; ++cfa)
     for (bool raw10 : {false, true})
         for (bool hor : {false, true})
             for (unsigned w : {8u, 16u, 20u, 64u, 66u})
@@ -604,6 +832,7 @@ void tpg_pattern() {
                     cfg.enable = true;
                     cfg.horizontal = hor;
                     cfg.raw10 = raw10;
+                    cfg.cfa = static_cast<uint8_t>(cfa);
                     cfg.width = static_cast<uint16_t>(w);
                     cfg.height = static_cast<uint16_t>(h);
                     TpgCapture cap;
@@ -614,10 +843,93 @@ void tpg_pattern() {
                         CHECK_EQ(cap.lines[y].size(), wt);
                         bool ok = true;
                         for (unsigned x = 0; x < wt && x < cap.lines[y].size(); ++x)
-                            ok &= cap.lines[y][x] == tpg_oracle(x, y, wt, h, hor, raw10);
+                            ok &= cap.lines[y][x] == tpg_oracle(x, y, wt, h, hor, raw10, cfa);
                         CHECK(ok);
                     }
                 }
+}
+
+// V4.1, B0555 / B0572 / B0595 / B0621: dual-VC interleave. VC0 row N then
+// VC1 row N with the same content; tpg_fs on the first beat of each VC,
+// tpg_fe on the last line of each VC, one tpg_eof with the VC1 line of the
+// last row; px_sof once per VC.
+void tpg_dual() {
+    for (unsigned cfa : {0u, 3u}) {
+        TestPatternGenerator g;
+        g.reset();
+        TpgConfig cfg;
+        cfg.enable = true;
+        cfg.dual_vc = true;
+        cfg.cfa = static_cast<uint8_t>(cfa);
+        cfg.width = 16;
+        cfg.height = 8;
+        TpgCapture cap;
+        tpg_run(g, cfg, 2 * 8 * 4 + 3, cap);  // one frame: 16 lines of 4 beats
+        CHECK_EQ(cap.lines.size(), 16u);
+        bool ok = true;
+        for (size_t i = 0; i < cap.lines.size(); ++i) {
+            ok &= cap.line_vc[i] == i % 2;
+            for (unsigned x = 0; x < 16; ++x)
+                ok &= cap.lines[i][x] == tpg_oracle(x, unsigned(i / 2), 16, 8, false, false, cfa);
+        }
+        CHECK(ok);
+        CHECK((cap.fs_vc == std::vector<uint8_t>{0, 1}));
+        CHECK((cap.fe_vc == std::vector<uint8_t>{0, 1}));
+        CHECK((cap.eof_line == std::vector<size_t>{16}));
+        CHECK_EQ(cap.sof_flags, 2u);
+    }
+}
+
+// V4.1, B0606 / B0629: every field is latched in CALC_THRESHOLDS; a write
+// during a frame applies from the next frame, never inside the frame. A
+// stop requested inside a dual row pair completes the frame (B0608/B0618).
+void tpg_latch() {
+    TestPatternGenerator g;
+    g.reset();
+    TpgConfig cfg;
+    cfg.enable = true;
+    cfg.width = 16;
+    cfg.height = 8;
+    TpgCapture cap;
+    tpg_run(g, cfg, 10, cap);  // frame 0 started: 2 lines and a half
+    CHECK(cap.lines.size() >= 2 && cap.lines.size() < 8);
+    cfg.cfa = 2;
+    cfg.raw10 = true;
+    cfg.dual_vc = true;
+    cfg.height = 9;
+    cfg.horizontal = true;
+    tpg_run(g, cfg, 200, cap, nullptr, 10);  // rest of frame 0, then frame 1 with the new set
+    CHECK(cap.lines.size() >= 8 + 18);
+    bool ok = true;
+    for (size_t i = 0; i < 8; ++i) {
+        ok &= cap.line_vc[i] == 0;
+        for (unsigned x = 0; x < 16; ++x) ok &= cap.lines[i][x] == tpg_oracle(x, unsigned(i), 16, 8, false, false, 0);
+    }
+    CHECK(ok);  // frame 0 kept its configuration
+    ok = true;
+    for (size_t i = 8; i < 8 + 18 && i < cap.lines.size(); ++i) {
+        const unsigned row = unsigned(i - 8) / 2;
+        ok &= cap.line_vc[i] == (i - 8) % 2;
+        for (unsigned x = 0; x < 16; ++x) ok &= cap.lines[i][x] == tpg_oracle(x, row, 16, 9, true, true, 2);
+    }
+    CHECK(ok);  // frame 1: dual, height 9, horizontal, GBRG, RAW10
+    CHECK_EQ(g.height_shadow(), 9u);
+    // Stop after the VC0 line of a row: the frame completes, ending on a VC1 line.
+    TestPatternGenerator h;
+    h.reset();
+    TpgConfig d;
+    d.enable = true;
+    d.dual_vc = true;
+    d.width = 16;
+    d.height = 8;
+    TpgCapture c2;
+    tpg_run(h, d, 2 + 4 * 5, c2);  // into the VC1 line of row 2
+    d.enable = false;
+    tpg_run(h, d, 200, c2, nullptr, 22);
+    CHECK_EQ(c2.lines.size(), 16u);
+    CHECK(!c2.line_vc.empty() && c2.line_vc.back() == 1);
+    CHECK_EQ(c2.eof, 1u);
+    CHECK(h.state() == TestPatternGenerator::State::Idle);
 }
 
 void tpg_timing() {
@@ -706,6 +1018,8 @@ struct Harness : SysEvents, PaEvents {
              fnum_err = 0, crc = 0, lane_abort = 0, frame_sync = 0, ecc2 = 0;
     std::vector<uint16_t> capture_ids;
     std::vector<uint64_t> capture_ts;
+    uint32_t error_capture = 0;
+    unsigned error_captures = 0, meta_ovf = 0;
     std::map<unsigned, FrameInfo> published;
     unsigned publish_events = 0;
 
@@ -723,11 +1037,20 @@ struct Harness : SysEvents, PaEvents {
     void sys_line_buffer_overflow() override { ++lb_ovf; }
     void sys_cdc_overflow() override { ++cdc_ovf; }
     void sys_frame_dropped() override { ++dropped; }
-    void sys_capture_start(uint16_t id, uint64_t ts) override {
+    // Every capture_end (migration D02): ids of ended captures, dropped or not;
+    // done = not dropped, with the published lead-FS timestamp.
+    void sys_capture_end(uint16_t id, bool d, uint64_t ts) override {
         capture_ids.push_back(id);
-        capture_ts.push_back(ts);
+        if (d) {
+            ++done;
+            capture_ts.push_back(ts);
+        }
     }
-    void sys_capture_done() override { ++done; }
+    void sys_error_capture(uint32_t v) override {
+        error_capture = v;
+        ++error_captures;
+    }
+    void sys_meta_overflow() override { ++meta_ovf; }
     void sys_published(unsigned vc, const FrameInfo& f) override {
         published[vc] = f;
         ++publish_events;
@@ -908,6 +1231,61 @@ void pipe_crc_drop() {
     CHECK(h.axis.violations().empty());
 }
 
+// V4.2 pilot: a Staggered HDR sensor (VP build SENSOR_EXPOSURES = 2) with
+// vc_exposure_map = 1: VC1 is the Long exposure (lead channel, TID 0) and VC0
+// the Short one (TID 1, Table 668). A clean capture reaches the ISP whole on
+// both TIDs; a CRC error on the Short exposure drops the capture, every
+// exposure receives an abort beat (mask 11), nothing of it follows, and the
+// next capture is delivered whole, its Short behind its Long (B1289).
+void pipe_dual_sensor() {
+    Harness h;
+    h.cfg.fc.sensor_dual_vc = true;
+    h.cfg.fc.vc_exposure_map = true;
+    auto px = [](unsigned vc, unsigned y) { return pack(px_line(64, true, 100 * vc + y), true); };
+    auto capture = [&](uint16_t fn, int bad_short_line) {
+        h.burst(bfm::short_packet(1, bfm::DT_FS, fn));
+        h.burst(bfm::short_packet(0, bfm::DT_FS, fn));
+        for (unsigned y = 0; y < 4; ++y) {
+            h.burst(bfm::long_packet(1, bfm::DT_RAW10, px(1, y)));
+            Bytes p = bfm::long_packet(0, bfm::DT_RAW10, px(0, y));
+            if (int(y) == bad_short_line) p[4 + 3] ^= 0x01;
+            h.burst(p);
+        }
+        h.burst(bfm::short_packet(1, bfm::DT_FE, fn));
+        h.burst(bfm::short_packet(0, bfm::DT_FE, fn));
+        CHECK(h.settle());
+    };
+    auto whole = [&](size_t from) {
+        const auto& L = h.axis.lines();
+        bool ok = L.size() == from + 8;
+        for (size_t i = from; ok && i < L.size(); ++i) {
+            const unsigned k = unsigned(i - from), tid = k % 2, vc = tid == 0 ? 1u : 0u;
+            ok &= L[i].tid == tid && L[i].sof == (k < 2) && L[i].bytes == px(vc, k / 2) && !L[i].err;
+        }
+        return ok;
+    };
+    capture(1, -1);
+    CHECK(whole(0));
+    CHECK_EQ(h.done, 1u);
+    CHECK_EQ(h.capture_ids.size(), 1u);  // one capture for the two frames
+    const size_t from2 = h.axis.lines().size();
+    const uint64_t ab0 = h.axis.abort_beats();
+    capture(2, 1);
+    CHECK_EQ(h.crc, 1u);
+    CHECK_EQ(h.dropped, 1u);
+    CHECK_EQ(h.done, 1u);
+    CHECK(h.axis.abort_beats() >= ab0 + 2);  // at least one per exposure
+    // Of capture 2 only the lines before the error can have left: rows 0 and
+    // the start of the Short row 1, never a later Long row.
+    for (size_t i = from2; i < h.axis.lines().size(); ++i) CHECK(h.axis.lines()[i].bytes != px(1, 2));
+    const size_t from3 = h.axis.lines().size();
+    capture(3, -1);
+    CHECK(whole(from3));
+    CHECK_EQ(h.done, 2u);
+    CHECK_EQ(h.dropped, 1u);
+    CHECK(h.axis.violations().empty());
+}
+
 void pipe_lb_full() {
     // The ISP stalls: stream FIFO, then Line Buffer fill; at FULL_WATERMARK the
     // frame is dropped on the sensor path (no pixel lost silently, no overflow),
@@ -965,6 +1343,31 @@ void pipe_lb_overflow() {
     const auto l2 = h.frame(16, 2, true, 2, 9);
     CHECK(h.settle());
     CHECK(h.lines_from(from) == l2);
+}
+
+// V8 (MAS14 B1137, B1141): the ERROR_CAPTURE triggers are gated events. A CRC
+// error while the Reset Gate holds is not recorded and does not consume the
+// capture's "first error": the next error of the same capture is recorded.
+// (Ungated, the unit would take the first error internally, its register write
+// would be suppressed, and the later error would not be recorded: no capture.)
+void pipe_ecu_gate() {
+    Harness h;
+    bool block = false;
+    h.dp.set_evt_block([&block] { return block; });
+    h.burst(bfm::short_packet(0, bfm::DT_FS, 1));
+    std::vector<unsigned> captures;
+    for (unsigned y = 0; y < 5; ++y) {
+        Bytes p = bfm::long_packet(0, bfm::DT_RAW10, pack(px_line(32, true, y), true));
+        if (y == 1 || y == 3) p[p.size() - 1] ^= 0x01;  // CRC footer
+        block = y == 1;
+        h.burst(p);
+        CHECK(h.settle());
+        captures.push_back(h.error_captures);
+    }
+    block = false;
+    CHECK_EQ(h.crc, 2u);
+    CHECK((captures == std::vector<unsigned>{0, 0, 0, 1, 1}));  // recorded at the line-3 error
+    CHECK(h.error_capture != 0);
 }
 
 void pipe_cdc() {
@@ -1308,18 +1711,23 @@ void pipe_zero_wc() {
             h.burst(bfm::long_packet(0, dt, expect.back()));
         };
         const auto pa_lines = [&] { return unsigned(h.dp.packet_analyzer().context(0).line_count); };
-        // (1) empty packet at frame start: no line for the Frame Supervisor either
+        // D11 (MAS14 Table 6-16, supersedes C38): every image long packet counts
+        // as a line for the Frame Supervisor and the first one after FS consumes
+        // first_image_seen, a WC = 0 packet included (sensor protocol violation:
+        // that frame then carries no SOF). The published line count (Frame
+        // Context, from the payload beats) counts real lines only.
+        // (1) empty packet at frame start: a Frame Supervisor line, SOF consumed
         h.burst(bfm::short_packet(0, bfm::DT_FS, 1));
         h.burst(bfm::long_packet(0, dt, empty));
         CHECK(h.settle());
-        CHECK_EQ(pa_lines(), 0u);
+        CHECK_EQ(pa_lines(), 1u);
         line(1);
         CHECK(h.settle());
-        CHECK_EQ(pa_lines(), 1u);
+        CHECK_EQ(pa_lines(), 2u);
         line(2);
         h.burst(bfm::long_packet(0, dt, empty));  // and at frame end
         CHECK(h.settle());
-        CHECK_EQ(pa_lines(), 2u);
+        CHECK_EQ(pa_lines(), 4u);
         h.burst(bfm::short_packet(0, bfm::DT_FE, 1));
         ++frames;
         CHECK(h.settle());
@@ -1337,7 +1745,7 @@ void pipe_zero_wc() {
         h.burst(bfm::long_packet(0, dt, empty));
         line(5);
         CHECK(h.settle());
-        CHECK_EQ(pa_lines(), 2u);
+        CHECK_EQ(pa_lines(), 3u);
         h.burst(bfm::short_packet(0, bfm::DT_FE, 3));
         ++frames;
         // (4) only empty packets, then a clean frame
@@ -1351,17 +1759,20 @@ void pipe_zero_wc() {
         ++frames;
         CHECK(h.settle());
         CHECK(h.lines_from(0) == expect);
-        // Scoreboard of frame delimiters: one SOF per frame with pixels, on its first line.
+        // Scoreboard of frame delimiters: frames 1 and 2 start with an empty image
+        // packet, which consumed their SOF (D11); frames 3 and 5 carry it on
+        // their first line.
         const auto& L = h.axis.lines();
-        const std::vector<bool> first = {true, false, true, true, false, true};
+        const std::vector<bool> first = {false, false, false, true, false, true};
         CHECK_EQ(L.size(), first.size());
         for (size_t i = 0; i < L.size() && i < first.size(); ++i) CHECK_EQ(L[i].sof, bool(first[i]));
-        CHECK_EQ(sof_count(h), frames);
+        CHECK_EQ(sof_count(h), frames - 2);
         CHECK_EQ(h.done, 5u);  // the empty-only frame is a capture too
         CHECK_EQ(h.dropped, 0u);
         CHECK(h.axis.violations().empty());
-        // The line number Packet Analyzer reports with an error ignores empty
-        // packets: a CRC error on the 2nd real line, after two empty packets, is line 2.
+        // The line number Packet Analyzer reports with an error counts every
+        // image long packet (D11): a CRC error on the 2nd real line, after two
+        // empty packets, is line 4.
         Harness e;
         e.burst(bfm::short_packet(0, bfm::DT_FS, 1));
         e.burst(bfm::long_packet(0, dt, empty));
@@ -1372,8 +1783,8 @@ void pipe_zero_wc() {
         e.burst(bad);
         CHECK(e.settle());
         CHECK_EQ(e.crc, 1u);
-        CHECK_EQ(e.last_err_line, 2u);
-        CHECK_EQ(unsigned(e.dp.packet_analyzer().context(0).line_count), 2u);
+        CHECK_EQ(e.last_err_line, 4u);
+        CHECK_EQ(unsigned(e.dp.packet_analyzer().context(0).line_count), 4u);
     }
 }
 
@@ -1415,7 +1826,10 @@ void ctl_unit() {
     step([](CtlIn& i) { i.capture_start[0] = true; });  // capture opened during HOLD: lead_seen
     o = f.outputs(false);
     CHECK(f.state() == ControlFsm::State::Flush && o.lb_flush && o.fb_flush && o.asm_abort_req && o.rx_ctx_clear);
-    CHECK_EQ(o.asm_abort_mask, 1u);
+    CHECK_EQ(o.asm_abort_mask, 3u);  // sensor path: every exposure (Figure 642)
+    CHECK_EQ(f.outputs(true).asm_abort_mask, 1u);  // single-channel TPG, map 0: TID 0
+    CHECK_EQ(f.outputs(true, CtlCfg{true, false}).asm_abort_mask, 2u);  // map 1: VC0 is TID 1
+    CHECK_EQ(f.outputs(true, CtlCfg{false, true}).asm_abort_mask, 3u);  // dual-channel TPG
     CHECK(!f.outputs(true).rx_ctx_clear);  // TPG selected: the sensor flags are not cleared
     step();
     CHECK(f.state() == ControlFsm::State::Skip);
@@ -1477,6 +1891,57 @@ void ctl_unit() {
 }
 
 // Block 6 alone: switch only at frame boundaries, mask until the incoming SOF.
+// V4.3, Figure 642: a DMA-only drop with stream_follow_dma_drop = 1 marks the
+// capture on the lead channel only and asks the stream to skip it; no discard,
+// no abort, no state change. With 0 nothing is issued; the capture is still
+// counted once at its capture_end (B1018, B1064/B1065).
+void ctl_skip() {
+    for (const bool follow : {false, true})
+        for (const uint8_t lead : {0, 1}) {
+            ControlFsm f;
+            f.reset();
+            auto step = [&](const std::function<void(CtlIn&)>& mod = nullptr) {
+                CtlIn in;
+                in.core_enable = in.axis_enable = true;
+                in.lead_vc = lead;
+                in.follow_dma_drop = follow;
+                if (mod) mod(in);
+                return f.clock(in);
+            };
+            step();
+            const unsigned s = lead;  // the slot does not matter; use one per case
+            step([&](CtlIn& i) { i.capture_start[s] = true; });
+            CHECK(f.state() == ControlFsm::State::Run);
+            const uint8_t disc = f.discard();
+            step([](CtlIn& i) { i.dma_drop = true; });  // one cycle after capture_start
+            CtlOut o = f.outputs(false);
+            CHECK(f.state() == ControlFsm::State::Run && f.discard() == disc);
+            CHECK(!o.asm_abort_req && !o.dma_abort_req && !o.lb_flush);
+            CHECK_EQ(o.capture_drop, follow);
+            CHECK_EQ(o.asm_skip_req, follow);
+            if (follow) {
+                CHECK_EQ(o.drop_vc_mask, uint8_t(1u << lead));
+                CHECK_EQ(o.asm_skip_mask, 1u);
+            }
+            CHECK(!f.quiescent(true, true) || !follow);
+            step();
+            o = f.outputs(false);
+            CHECK(!o.capture_drop && !o.asm_skip_req);  // one pulse
+            CHECK(step([&](CtlIn& i) { i.capture_end[s] = true; }));  // frame_drop_pulse at capture_end
+            CHECK(!step());
+        }
+    // A DMA drop outside ST_RUN (ST_SKIP): no skip.
+    ControlFsm f;
+    f.reset();
+    CtlIn in;
+    in.core_enable = in.axis_enable = in.follow_dma_drop = true;
+    f.clock(in);
+    CHECK(f.state() == ControlFsm::State::Skip);
+    in.dma_drop = true;
+    f.clock(in);
+    CHECK(!f.outputs(false).asm_skip_req && !f.outputs(false).capture_drop);
+}
+
 void mux_unit() {
     TpgMux m;
     m.reset();
@@ -1598,20 +2063,24 @@ struct ObsRec : CaptureObserver, AxisSink {
         uint64_t seq;
         bool abort;
         CaptureOutcome out;
+        uint8_t tid = 0;  // beats only
     };
     std::vector<Ev> ev;
     std::function<bool(uint64_t)> ready = [](uint64_t) { return true; };
     const SysDatapath* dp = nullptr;
     uint64_t cyc = 0;
     std::size_t max_wait = 0;
+    std::size_t max_ledger = 0;
     void capture_start(uint64_t seq, uint16_t, uint64_t, uint32_t) override { ev.push_back({'S', seq, false, {}}); }
     void capture_end(uint64_t seq, CaptureOutcome o) override { ev.push_back({'E', seq, false, o}); }
     void capture_stream_end(uint64_t seq) override { ev.push_back({'X', seq, false, {}}); }
     void source_reset(uint32_t) override { ev.push_back({'R', 0, false, {}}); }
     bool axis_cycle(bool valid, const AxisBeat& b) override {
         if (dp) max_wait = std::max(max_wait, dp->stream_wait_size());
+        if (dp) max_ledger = std::max(max_ledger, dp->ledger_size());
         const bool r = ready(cyc++);
-        if (valid && r) ev.push_back({'B', b.vp_capture_seq, b.tkeep == 0 && b.tlast && (b.tuser & 2u) != 0, {}});
+        if (valid && r)
+            ev.push_back({'B', b.vp_capture_seq, b.tkeep == 0 && b.tlast && (b.tuser & 2u) != 0, {}, b.tid});
         return r;
     }
     unsigned count(char k, uint64_t seq) const {
@@ -1619,10 +2088,12 @@ struct ObsRec : CaptureObserver, AxisSink {
         for (const Ev& e : ev) n += e.kind == k && e.seq == seq;
         return n;
     }
-    std::vector<uint64_t> aborts() const {
+    // Abort beats on one TID. The sensor path aborts both exposures (mask 11,
+    // MAS14 Figure 642): the TID 1 beat follows the TID 0 one.
+    std::vector<uint64_t> aborts(uint8_t tid = 0) const {
         std::vector<uint64_t> v;
         for (const Ev& e : ev)
-            if (e.kind == 'B' && e.abort) v.push_back(e.seq);
+            if (e.kind == 'B' && e.abort && e.tid == tid) v.push_back(e.seq);
         return v;
     }
     CaptureOutcome outcome(uint64_t seq) const {
@@ -1692,6 +2163,7 @@ void obs_stop_between_lines() {
         b.stop();
         CHECK(b.h.settle());
         CHECK(b.rec.aborts() == std::vector<uint64_t>{1});
+        CHECK(b.rec.aborts(1) == std::vector<uint64_t>{1});
         CHECK(b.rec.outcome(1) == CaptureOutcome::Dropped);
         CHECK_EQ(b.rec.count('X', 1), 1u);
         CHECK(b.rec.ev.back().kind == 'X');  // after the abort beat
@@ -1720,6 +2192,7 @@ void obs_stop_midline() {
         CHECK(b.h.dp.control_fsm().state() == ControlFsm::State::Idle);
         CHECK(b.h.dp.axis_master().state() == AxisMaster::State::Passthrough && !b.h.dp.axis_master().tvalid());
         CHECK(b.rec.aborts() == std::vector<uint64_t>{1});
+        CHECK(b.rec.aborts(1) == std::vector<uint64_t>{1});
         CHECK(b.rec.outcome(1) == CaptureOutcome::Dropped);
         CHECK(b.rec.ev.back().kind == 'X' && b.rec.ev.back().seq == 1);
         b.rec.check_final();
@@ -1746,6 +2219,7 @@ void obs_stop_after_fs() {
         b.stop();
         CHECK(b.h.settle());
         CHECK(b.rec.aborts() == std::vector<uint64_t>{0});
+        CHECK(b.rec.aborts(1) == std::vector<uint64_t>{0});
         CHECK(b.rec.outcome(2) == CaptureOutcome::Dropped);
         CHECK_EQ(b.rec.count('X', 2), 1u);
         b.rec.check_final();
@@ -1790,6 +2264,118 @@ void obs_pending_bound() {
     b.rec.check_final();
 }
 
+// V8 review F2: the Short exposure of capture 1 loses its Frame End and no
+// newer Short Frame Start comes (MAS has no capture timeout), while Long frames
+// keep arriving and ending: capture 1 stays open, the other slot is reused.
+// Each later capture reports its own terminal as soon as it has ended, before
+// its stream boundary; the ledger holds only the open captures (+1 for the
+// cycle of the claim decision), whatever the number of frames; capture 1 ends
+// when its Short FE finally comes. With `observe` false nothing is attached as
+// observer and the ledger must stay just as small.
+void obs_ledger_missing_fe(bool observe, unsigned lead_frames) {
+    ObsBench b;
+    if (!observe) b.h.dp.set_capture_observer(nullptr);
+    b.h.cfg.fc.sensor_dual_vc = true;  // MAS literal: a capture waits for its lag channel
+    auto send = [&](unsigned vc, uint8_t dt, uint16_t n) {
+        b.h.burst(bfm::short_packet(vc, dt, n));
+        while (!b.h.pending.empty()) b.h.step();
+        b.h.run(40);
+    };
+    std::size_t max_ledger = 0;
+    send(0, bfm::DT_FS, 1);
+    send(1, bfm::DT_FS, 1);
+    send(0, bfm::DT_FE, 1);  // Long 1 ends; Short 1 never gets its FE (yet)
+    for (unsigned n = 2; n <= lead_frames; ++n) {
+        send(0, bfm::DT_FS, static_cast<uint16_t>(n));
+        send(0, bfm::DT_FE, static_cast<uint16_t>(n));
+        max_ledger = std::max(max_ledger, b.h.dp.ledger_size());
+        if (observe) {
+            unsigned starts = 0, ends = 0;
+            for (const auto& e : b.rec.ev) {
+                starts += e.kind == 'S';
+                ends += e.kind == 'E';
+            }
+            CHECK(starts - ends <= 2);  // capture 1 and at most the one just opened
+        }
+    }
+    max_ledger = std::max(max_ledger, b.rec.max_ledger);
+    std::printf("ledger: %u lead frames, observer %d, ledger now %zu, max %zu\n", lead_frames, observe ? 1 : 0,
+                b.h.dp.ledger_size(), max_ledger);
+    CHECK(max_ledger <= 3);
+    CHECK(b.h.dp.ledger_size() <= 2);
+    if (observe) {
+        CHECK_EQ(b.rec.count('E', 1), 0u);  // capture 1 is still open
+        unsigned later_ends = 0;
+        for (const auto& e : b.rec.ev) later_ends += e.kind == 'E';
+        CHECK(later_ends >= lead_frames / 2 - 1);  // every other lead FS opens a capture (one slot is held)
+    }
+    send(1, bfm::DT_FE, 1);  // the Short FE of capture 1 at last
+    if (observe) {
+        CHECK_EQ(b.rec.count('E', 1), 1u);
+        CHECK(b.rec.outcome(1) == CaptureOutcome::Ok);
+    }
+    b.stop();
+    CHECK(b.h.settle());
+    CHECK_EQ(b.h.dp.ledger_size(), 0u);
+    if (observe) b.rec.check_final();  // per capture: one terminal, then one boundary
+}
+
+// V8 review F2, 64-bit key: capture 1 stays open (Short FE lost) while more
+// than 2^14 captures pass, so a later capture gets capture 1's FRAME_ID again.
+// Its end must resolve its own entry (keyed by the 64-bit sequence), not
+// capture 1's; capture 1 reports only when its own Short FE comes.
+struct IdsObs : CaptureObserver {
+    ObsRec* rec = nullptr;
+    std::vector<std::pair<uint64_t, uint16_t>> starts;  // seq, frame_id
+    void capture_start(uint64_t s, uint16_t id, uint64_t ts, uint32_t ep) override {
+        starts.push_back({s, id});
+        rec->capture_start(s, id, ts, ep);
+    }
+    void capture_end(uint64_t s, CaptureOutcome o) override { rec->capture_end(s, o); }
+    void capture_stream_end(uint64_t s) override { rec->capture_stream_end(s); }
+    void source_reset(uint32_t e) override { rec->source_reset(e); }
+};
+
+void obs_ledger_wrap() {
+    ObsBench b;
+    b.h.cfg.fc.sensor_dual_vc = true;
+    IdsObs ids;
+    ids.rec = &b.rec;
+    b.h.dp.set_capture_observer(&ids);
+    auto send = [&](unsigned vc, uint8_t dt, uint16_t n) {
+        b.h.burst(bfm::short_packet(vc, dt, n), 2);
+        while (!b.h.pending.empty()) b.h.step();
+        b.h.run(12);
+    };
+    send(0, bfm::DT_FS, 1);
+    send(1, bfm::DT_FS, 1);
+    send(0, bfm::DT_FE, 1);
+    CHECK(!ids.starts.empty() && ids.starts[0].first == 1);
+    const uint16_t id1 = ids.starts.empty() ? 0 : ids.starts[0].second;
+    uint64_t reused = 0;
+    for (unsigned n = 2; reused == 0 && n < 40000; ++n) {
+        send(0, bfm::DT_FS, static_cast<uint16_t>(n));
+        if (ids.starts.size() > 1 && ids.starts.back().second == id1 && ids.starts.back().first != 1)
+            reused = ids.starts.back().first;
+        send(0, bfm::DT_FE, static_cast<uint16_t>(n));
+    }
+    CHECK(reused != 0);
+    // The next lead FS ends the capture that reused the FRAME_ID (its lag never comes).
+    send(0, bfm::DT_FS, 3);
+    send(0, bfm::DT_FE, 3);
+    std::printf("wrap: FRAME_ID %u reused by seq %llu, ledger %zu\n", id1, (unsigned long long)reused,
+                b.h.dp.ledger_size());
+    CHECK_EQ(b.rec.count('E', reused), 1u);
+    CHECK(b.rec.outcome(reused) == CaptureOutcome::Ok);
+    CHECK_EQ(b.rec.count('E', 1), 0u);  // capture 1 not resolved by the reuse
+    CHECK(b.h.dp.ledger_size() <= 2);
+    send(1, bfm::DT_FE, 1);
+    CHECK_EQ(b.rec.count('E', 1), 1u);
+    b.stop();
+    CHECK(b.h.settle());
+    b.rec.check_final();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1800,15 +2386,26 @@ int main(int argc, char** argv) {
         {"b2p_wc_align", b2p_wc_align},
         {"lb_fwft", lb_fwft},
         {"fb_formats", fb_formats},
+        {"fb_overflow_edge", fb_overflow_edge},
         {"axis_skid", axis_skid},
         {"axis_abort", axis_abort},
+        {"axis_tid_map", axis_tid_map},
+        {"axis_gate_short", axis_gate_short},
+        {"axis_abort_order", axis_abort_order},
+        {"axis_skip", axis_skip},
+        {"axis_enable_gate", axis_enable_gate},
+        {"ctl_skip", ctl_skip},
         {"tpg_pattern", tpg_pattern},
         {"tpg_timing", tpg_timing},
+        {"tpg_dual", tpg_dual},
+        {"tpg_latch", tpg_latch},
         {"pipe_frame_raw10", [] { pipe_frame(true); }},
         {"pipe_frame_raw12", [] { pipe_frame(false); }},
         {"pipe_crc_drop", pipe_crc_drop},
+        {"pipe_dual_sensor", pipe_dual_sensor},
         {"pipe_lb_full", pipe_lb_full},
         {"pipe_lb_overflow", pipe_lb_overflow},
+        {"pipe_ecu_gate", pipe_ecu_gate},
         {"pipe_cdc", pipe_cdc},
         {"pipe_wc_align", pipe_wc_align},
         {"pipe_tpg", pipe_tpg},
@@ -1824,6 +2421,9 @@ int main(int argc, char** argv) {
         {"obs_stop_midline", obs_stop_midline},
         {"obs_stop_after_fs", obs_stop_after_fs},
         {"obs_pending_bound", obs_pending_bound},
+        {"obs_ledger_missing_fe", [] { obs_ledger_missing_fe(true, 101); obs_ledger_missing_fe(true, 600); }},
+        {"obs_ledger_no_observer", [] { obs_ledger_missing_fe(false, 600); }},
+        {"obs_ledger_wrap", obs_ledger_wrap},
     };
     const auto it = cases.find(which);
     if (it == cases.end()) {

@@ -292,6 +292,16 @@ static void check_camera(void)
         rw("EXPECTED_RESOLUTION", base + FX1_CSI2_EXPECTED_RESOLUTION, 0x02D00500u, 0xFFFFFFFFu);
         rw("DMA_BUFFER0_ADDR", base + FX1_CSI2_DMA_BUFFER0_ADDR, 0x8ABCDE00u, 0xFFFFFFFFu);
         rw("DMA_BUFFER1_ADDR", base + FX1_CSI2_DMA_BUFFER1_ADDR, 0x81234500u, 0xFFFFFFFFu);
+        /* DMA_ATTR: max_outstanding [22:16] is RO, the build parameter of this
+         * platform (D62: 1, not the component default 8); a write leaves it. */
+        const uint32_t attr = fx1_read32(base + FX1_CSI2_DMA_ATTR);
+        expect_eq("DMA_ATTR reset value", base + FX1_CSI2_DMA_ATTR, attr,
+                  FX1_CSI2_DMA_ATTR_RESET | (FX1_CSI2_MAX_OUTSTANDING << FX1_CSI2_DMA_ATTR_MAX_OUTSTANDING_SHIFT));
+        fx1_write32(base + FX1_CSI2_DMA_ATTR, 0xFFFFFFFFu);
+        expect_eq("DMA_ATTR.max_outstanding read-only", base + FX1_CSI2_DMA_ATTR,
+                  fx1_read32(base + FX1_CSI2_DMA_ATTR) & FX1_CSI2_DMA_ATTR_MAX_OUTSTANDING_MASK,
+                  FX1_CSI2_MAX_OUTSTANDING << FX1_CSI2_DMA_ATTR_MAX_OUTSTANDING_SHIFT);
+        fx1_write32(base + FX1_CSI2_DMA_ATTR, attr); /* as found */
     }
     begin(present ? "I2C0 + sensor" : "I2C0");
     const uint32_t i2c = FX1_I2C0_BASE;

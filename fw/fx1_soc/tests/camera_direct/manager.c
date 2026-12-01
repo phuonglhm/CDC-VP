@@ -253,7 +253,14 @@ static void bring_up(const fx1_camera_cfg* c, uint32_t code)
         fx1_log_hex("  isp state", (uint32_t)g_cam.isp.state);
     }
     fx1_check(rc == FX1_CAMERA_OK, code, "manager: configured");
-    fx1_check(fx1_camera_start(&g_cam) == FX1_CAMERA_OK, code | 1u, "manager: started");
+    const int srt = fx1_camera_start(&g_cam);
+    if (srt != FX1_CAMERA_OK) {
+        fx1_log_hex("  start rc", (uint32_t)srt);
+        fx1_log_hex("  CSI PHY_STATUS", fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_PHY_STATUS));
+        fx1_log_hex("  CSI PROTOCOL_CONFIG", fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_PROTOCOL_CONFIG));
+        fx1_log_hex("  CSI LANE_ALIGN_STATUS", fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_LANE_ALIGN_STATUS));
+    }
+    fx1_check(srt == FX1_CAMERA_OK, code | 1u, "manager: started");
 #if CAM_TPG
     fx1_check(fx1_camera_tpg_frame(&g_cam) == FX1_CAMERA_OK, code | 2u, "manager: TPG frame");
 #endif

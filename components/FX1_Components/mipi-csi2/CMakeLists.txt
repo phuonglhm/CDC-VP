@@ -133,7 +133,7 @@ endif()
 # Receive datapath cores without SystemC (unit-testable on their own).
 add_library(fx1_csi2_rx_core STATIC controller/src/csi2_protocol.cpp controller/src/lane_management.cpp
   controller/src/packet_analyzer.cpp controller/src/pixel_path.cpp controller/src/stream_out.cpp
-  controller/src/frame_control.cpp controller/src/sys_datapath.cpp controller/src/axis_monitor.cpp controller/src/dma_engine.cpp)
+  controller/src/frame_control.cpp controller/src/error_capture.cpp controller/src/sys_datapath.cpp controller/src/axis_monitor.cpp controller/src/dma_engine.cpp)
 target_compile_features(fx1_csi2_rx_core PUBLIC cxx_std_17)
 target_include_directories(fx1_csi2_rx_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/controller/include> $<INSTALL_INTERFACE:include>)
@@ -183,15 +183,29 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
   foreach(case b2p_raw10 b2p_raw12 b2p_wc_align lb_fwft fb_formats axis_skid axis_abort tpg_pattern tpg_timing
                pipe_frame_raw10 pipe_frame_raw12 pipe_crc_drop pipe_lb_full pipe_lb_overflow pipe_cdc pipe_wc_align
                pipe_tpg fc_checks ctl_core_disable ctl_unit ctl_core_pulse pipe_zero_wc mux_unit pipe_quiescent
-               pipe_bench obs_stop_between_lines obs_stop_midline obs_stop_after_fs obs_pending_bound)
+               pipe_bench obs_stop_between_lines obs_stop_midline obs_stop_after_fs obs_pending_bound
+               axis_tid_map axis_gate_short axis_abort_order axis_skip axis_enable_gate ctl_skip tpg_dual tpg_latch
+               pipe_dual_sensor fb_overflow_edge pipe_ecu_gate obs_ledger_missing_fe obs_ledger_no_observer
+               obs_ledger_wrap)
     add_test(NAME fx1_csi2_sys_${case} COMMAND test_fx1_csi2_sys_datapath ${case})
     set_tests_properties(fx1_csi2_sys_${case} PROPERTIES TIMEOUT 60 LABELS "fx1_csi2;fx1_csi2_unit")
+  endforeach()
+
+  # Migration V2 (CSR14 + MAS14): Frame Context, Record Builder, Error Capture Unit.
+  add_executable(test_fx1_csi2_capture_v14 tests/test_csi2_capture_v14.cpp)
+  target_link_libraries(test_fx1_csi2_capture_v14 PRIVATE fx1_csi2_rx_core)
+  foreach(case single_exposure literal_single_vc dual_lead0 dual_lead1 overlap lag_lost slots_full_wrap
+               disable_records record_content meta_overflow record_vs_payload cur_frame_id_timing tpg_record ecu_unit
+               bank_lifetime bank_lifetime_literal)
+    add_test(NAME fx1_csi2_v14_${case} COMMAND test_fx1_csi2_capture_v14 ${case})
+    set_tests_properties(fx1_csi2_v14_${case} PROPERTIES TIMEOUT 60 LABELS "fx1_csi2;fx1_csi2_unit")
   endforeach()
 
   add_executable(test_fx1_csi2_dma tests/test_csi2_dma.cpp)
   target_link_libraries(test_fx1_csi2_dma PRIVATE fx1_csi2_rx_core fx1_csi2_bfm)
   foreach(case frame_raw10 frame_raw12 frame_raw10_to16 frame_raw12_to16 bursts pingpong layout bounds
-               claim_refused cfg_latched overflow back_to_back ctl_drop stream_backlog)
+               claim_refused low_bits cfg_latched overflow back_to_back ctl_drop stream_backlog
+               meta_record meta_area_overflow ids_outstanding line_count stale_binding drain_kept meta_cmd_fifo)
     add_test(NAME fx1_csi2_dma_${case} COMMAND test_fx1_csi2_dma ${case})
     set_tests_properties(fx1_csi2_dma_${case} PROPERTIES TIMEOUT 120 LABELS "fx1_csi2;fx1_csi2_unit")
   endforeach()
@@ -199,7 +213,8 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
   add_executable(test_fx1_csi2_sensor tests/test_csi2_sensor.cpp)
   target_include_directories(test_fx1_csi2_sensor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(test_fx1_csi2_sensor PRIVATE fx1_csi2_controller fx1_csi2_drv fx1_csi2_sensor)
-  foreach(case stream raw12_2lane stream_noncontinuous controls raw_file reset_mid_frame restart_before_fe raw_short raw_partial raw_mode_change raw_load_errors faults)
+  foreach(case stream raw12_2lane stream_noncontinuous controls raw_file reset_mid_frame restart_before_fe raw_short raw_partial raw_mode_change raw_load_errors faults
+               ready_no_stream)
     add_test(NAME fx1_csi2_sensor_${case} COMMAND test_fx1_csi2_sensor ${case} ${CMAKE_CURRENT_BINARY_DIR})
     set_tests_properties(fx1_csi2_sensor_${case} PROPERTIES TIMEOUT 600 LABELS "fx1_csi2;fx1_phy_slow")
   endforeach()
@@ -209,7 +224,8 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
   target_link_libraries(test_fx1_csi2_dma_ctrl PRIVATE fx1_csi2_controller fx1_csi2_drv fx1_csi2_bfm)
   foreach(case soft_reset_delayed full_reset_delayed resetn_delayed abort_delayed_p0 abort_delayed_p1
                disable_delayed core_disable_open core_disable_after_fe slverr_first slverr_mid slverr_last
-               decerr_mid_p0 slverr_partial late_response driver_api)
+               decerr_mid_p0 slverr_partial late_response first_fault driver_api tpg_dual_dma follow_drop0
+               follow_drop1)
     add_test(NAME fx1_csi2_dmactl_${case} COMMAND test_fx1_csi2_dma_ctrl ${case})
     set_tests_properties(fx1_csi2_dmactl_${case} PROPERTIES TIMEOUT 120 LABELS "fx1_csi2;fx1_csi2_unit")
   endforeach()
@@ -226,7 +242,7 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
   target_link_libraries(test_fx1_csi2_rx_phy PRIVATE fx1_csi2_controller fx1_csi2_dphy_bfm fx1_csi2_drv)
   target_include_directories(test_fx1_csi2_rx_phy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   foreach(case frame_raw10_4lane frame_raw12_2lane frame_raw10_1lane errors unarmed skew
-               soft_reset_aligned soft_reset_latency soft_reset_noclk stall_drop tpg
+               soft_reset_aligned soft_reset_latency soft_reset_noclk soft_reset_noclk_applied stop_state_irq ulps_clock stall_drop tpg
                core_pulse_lat0 core_pulse_lat1 core_pulse_lat20 zero_wc dma_sensor dma_tpg dma_stream_backlog drv_camera drv_recover)
     add_test(NAME fx1_csi2_rxphy_${case} COMMAND test_fx1_csi2_rx_phy ${case})
     set_tests_properties(fx1_csi2_rxphy_${case} PROPERTIES TIMEOUT 600 LABELS "fx1_csi2;fx1_phy_slow")
@@ -267,6 +283,16 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
                      --check ${CMAKE_CURRENT_SOURCE_DIR}/examples/axis_source_demo/expected)
     set_tests_properties(fx1_csi2_axisdemo_expected_check PROPERTIES TIMEOUT 60 LABELS "fx1_csi2")
   endif()
+  # CSR14 register map: the generated header and the CSR test table agree with
+  # the snapshot of the independent parser tools/csr_oracle.py (V1.1).
+  if(_csi2_python3)
+    add_test(NAME fx1_csi2_csr_oracle_check
+             COMMAND ${_csi2_python3} -I -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/csr_oracle.py
+                     --from-json ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/csr_v14_oracle.json
+                     --check-header ${CMAKE_CURRENT_SOURCE_DIR}/driver/include/fx1_csi2/fx1_csi2_regs.h
+                     --check-table ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/csr_v14_table.inc)
+    set_tests_properties(fx1_csi2_csr_oracle_check PROPERTIES TIMEOUT 60 LABELS "fx1_csi2;fx1_csi2_unit")
+  endif()
   # Throughput benchmark: label fx1_bench, outside every fx1_csi2* label (ctest -L is a regex).
   add_test(NAME fx1_csi2_rxphy_bench_640x480 COMMAND test_fx1_csi2_rx_phy bench_640x480)
   set_tests_properties(fx1_csi2_rxphy_bench_640x480 PROPERTIES TIMEOUT 3600 LABELS "fx1_bench")
@@ -274,8 +300,8 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
   add_executable(test_fx1_csi2_controller tests/test_csi2_controller.cpp)
   target_include_directories(test_fx1_csi2_controller PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(test_fx1_csi2_controller PRIVATE fx1_csi2_controller fx1_csi2_dphy_bfm)
-  foreach(case csr_reset csr_access csr_partial csr_reserved irq counters gsp timestamp soft_reset_scope
-               reset_drain reset_drain_resetn full_reset ownership hw_guard)
+  foreach(case csr_reset csr_access csr_partial csr_reserved axil_boundary irq counters gsp timestamp soft_reset_scope
+               reset_drain reset_drain_resetn full_reset ownership hw_guard v8_fixes)
     add_test(NAME fx1_csi2_ctrl_${case} COMMAND test_fx1_csi2_controller ${case})
     set_tests_properties(fx1_csi2_ctrl_${case} PROPERTIES TIMEOUT 120 LABELS "fx1_csi2;fx1_csi2_unit")
   endforeach()
@@ -288,14 +314,15 @@ if(FX1_MIPI_CSI2_BUILD_TESTS)
   add_executable(test_fx1_csi2_driver_timeout tests/test_csi2_driver_timeout.cpp)
   target_link_libraries(test_fx1_csi2_driver_timeout PRIVATE fx1_csi2_drv)
   foreach(case zero below_poll max_poll10 max_poll_big poll_zero abort_in_budget abort_phase2_late abort_zero
-               abort_below_poll phy_start_late phy_start_in_budget)
+               abort_below_poll phy_start_late phy_start_in_budget ready_now ready_late_short_hs ready_no_clock
+               ready_lane_mismatch ready_lanes_after_budget ready_no_phy)
     add_test(NAME fx1_csi2_drv_timeout_${case} COMMAND test_fx1_csi2_driver_timeout ${case})
     set_tests_properties(fx1_csi2_drv_timeout_${case} PROPERTIES TIMEOUT 60 LABELS "fx1_csi2;fx1_csi2_unit")
   endforeach()
 
   add_executable(test_fx1_csi2_driver tests/test_csi2_driver.cpp)
   target_link_libraries(test_fx1_csi2_driver PRIVATE fx1_csi2_controller fx1_csi2_drv fx1_csi2_dphy_bfm)
-  foreach(case probe probe_bad_version timeouts irq_ts_gsp)
+  foreach(case probe probe_bad_version probe_bad_patch timeouts irq_ts_gsp)
     add_test(NAME fx1_csi2_drv_${case} COMMAND test_fx1_csi2_driver ${case})
     set_tests_properties(fx1_csi2_drv_${case} PROPERTIES TIMEOUT 120 LABELS "fx1_csi2;fx1_csi2_unit")
   endforeach()
@@ -318,14 +345,20 @@ set(_csi2_all_deps fx1_mipi_dphy fx1_mipi_dphy_wrapper fx1_csi2_bfm fx1_csi2_dph
     fx1_csi2_sensor)
 if(FX1_MIPI_CSI2_BUILD_TESTS)
   list(APPEND _csi2_all_deps test_fx1_csi2_packet test_fx1_dphy_startup test_fx1_dphy_hs test_fx1_csi2_controller test_fx1_csi2_driver test_fx1_csi2_driver_timeout
-       test_fx1_csi2_lane_packet test_fx1_csi2_sys_datapath test_fx1_csi2_dma test_fx1_csi2_dma_ctrl test_fx1_csi2_sensor test_fx1_dphy_pll_gate test_fx1_csi2_rx_phy)
+       test_fx1_csi2_lane_packet test_fx1_csi2_sys_datapath test_fx1_csi2_capture_v14 test_fx1_csi2_dma test_fx1_csi2_dma_ctrl test_fx1_csi2_sensor test_fx1_dphy_pll_gate test_fx1_csi2_rx_phy
+       test_fx1_csi2_capture_observer)
+  # Every executable a fx1_csi2_* test runs (migration V7: the observer test and
+  # the AXIS demo were missing, so a build of this target left them stale).
+  if(TARGET fx1_csi2_axis_source_demo)
+    list(APPEND _csi2_all_deps fx1_csi2_axis_source_demo)
+  endif()
 endif()
 add_custom_target(fx1_mipi_csi2_all)
 # Executables of the fast tests (label fx1_csi2_unit, no HS traffic through the
 # detailed PHY): what the fx1_soc CI gate builds and runs (M5b).
 if(FX1_MIPI_CSI2_BUILD_TESTS)
   add_custom_target(fx1_csi2_unit_tests)
-  add_dependencies(fx1_csi2_unit_tests test_fx1_csi2_packet test_fx1_dphy_startup test_fx1_csi2_lane_packet
+  add_dependencies(fx1_csi2_unit_tests test_fx1_csi2_capture_v14 test_fx1_csi2_packet test_fx1_dphy_startup test_fx1_csi2_lane_packet
                    test_fx1_csi2_sys_datapath test_fx1_csi2_dma test_fx1_csi2_dma_ctrl test_fx1_csi2_controller
                    test_fx1_csi2_driver_timeout test_fx1_csi2_driver test_fx1_csi2_capture_observer)
 endif()

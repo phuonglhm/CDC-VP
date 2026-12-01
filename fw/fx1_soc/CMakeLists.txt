@@ -517,6 +517,12 @@ if(CDC_BUILD_TESTS)
         endfunction()
         fx1_camera_isp_test(camera_isp_raw12 SOURCE ${_cisp}/stream.c DEFINES CAM_BITS=12 TIMEOUT_MS 80)
         fx1_camera_isp_test(camera_isp_raw10 SOURCE ${_cisp}/stream.c DEFINES CAM_BITS=10 TIMEOUT_MS 80)
+        # V5.4 pilot: the MAS14 continuous-clock profile (--camera-clock
+        # continuous) through the detailed D-PHY; CI keeps the labelled
+        # non-continuous default (P16). Same image as camera_isp_raw12.
+        fx1_expect_test(camera_isp_raw12_cont IMAGE camera_isp_raw12 RC 0 LABEL fx1_regression
+            REGEX "clock lane continuous \\(MAS14\\).*RESULT PASS" ARGS --camera --camera-clock continuous TIMEOUT_MS 80)
+        set_tests_properties(fx1_regression_camera_isp_raw12_cont PROPERTIES TIMEOUT 3600)  # ~27 min alone (x5.6 host cost)
         set(_i 0)
         foreach(_f csi_err backpressure odma_err timeout idma_hold idma_err sensor_stop_timeout sensor_stop_nack
                    stop_held sensor_stop_budget start_fail)
@@ -622,20 +628,31 @@ if(CDC_BUILD_TESTS)
         endfunction()
         fx1_camera_direct_test(camera_direct_raw12 DEFINES CAM_BITS=12 TIMEOUT_MS 60 ODMA_HI 0x8803ffff)
         fx1_camera_direct_test(camera_direct_raw10 DEFINES CAM_BITS=10 TIMEOUT_MS 60 ODMA_HI 0x8803ffff)
+        # V5.4 pilot: the direct path on the continuous-clock profile (same image).
+        fx1_expect_test(camera_direct_raw12_cont IMAGE camera_direct_raw12 RC 0 LABEL fx1_regression
+            REGEX "clock lane continuous \\(MAS14\\).*RESULT PASS" ARGS --camera --camera-clock continuous TIMEOUT_MS 60)
+        set_tests_properties(fx1_regression_camera_direct_raw12_cont PROPERTIES TIMEOUT 3600)  # ~20 min alone (x5.2 host cost)
         fx1_camera_direct_test(camera_direct_held_outputs DEFINES CAM_BITS=12 CAM_CASE=1 CAM_FRAMES=4 TIMEOUT_MS 120
             ODMA_HI 0x8803ffff LABEL fx1_regression)
         fx1_camera_direct_test(camera_direct_isp_pause DEFINES CAM_BITS=12 CAM_CASE=2 CAM_FRAMES=4 TIMEOUT_MS 120
             ODMA_HI 0x8803ffff LABEL fx1_regression)
         fx1_camera_direct_test(camera_direct_tpg640 DEFINES CAM_TPG=1 CAM_FRAMES=2 TIMEOUT_MS 1000 ODMA_HI 0x881fffff)
+        # The fault indices count every MIPI_DMA write, metadata records included
+        # (IP 1.2.0: one record write after the 32 lines of each claimed capture):
+        # 109 = 3 x 33 + 10 and 43 = 33 + 10 both hit line 9 of the target capture.
         # D2b (recover.c): direct + concurrent RAW dump into the two CSI sides
-        # (0x8100_0000, 0x8101_0000, 4 KiB each), CSI faults, resets, recovery.
-        set(_dump MIPI_WINDOWS 0x81000000:0x81000fff 0x81010000:0x81010fff)
+        # (0x8100_0000, 0x8101_0000), CSI faults, resets, recovery. IP 1.2.0
+        # layout (MAS14 Table 6-74, R = 4 KiB, M = 0x80): per side, the RAW ch0
+        # region B..B+R-1 and the metadata ch0 region B+2R..B+2R+M-1 (the
+        # record); the ch1 regions are reserved and must stay untouched.
+        set(_dump MIPI_WINDOWS 0x81000000:0x81000fff 0x81002000:0x8100207f
+                               0x81010000:0x81010fff 0x81012000:0x8101207f)
         fx1_camera_direct_test(camera_direct_dump_wrap SOURCE ${_cdir}/recover.c DEFINES CAM_CASE=10 CAM_FRAME_LENGTH=800u
             TIMEOUT_MS 120 ODMA_HI 0x8803ffff ${_dump} ARGS --camera-frame-id-preset 16381)
         fx1_camera_direct_test(camera_direct_dump_faults SOURCE ${_cdir}/recover.c DEFINES CAM_CASE=11 CAM_FRAME_LENGTH=800u
-            TIMEOUT_MS 250 ODMA_HI 0x8803ffff ${_dump} MIPI_ERRORS 1 ARGS --csi-dma-fault write-error:106 LABEL fx1_regression)
+            TIMEOUT_MS 250 ODMA_HI 0x8803ffff ${_dump} MIPI_ERRORS 1 ARGS --csi-dma-fault write-error:109 LABEL fx1_regression)
         fx1_camera_direct_test(camera_direct_dump_release_error SOURCE ${_cdir}/recover.c DEFINES CAM_CASE=12 CAM_FRAME_LENGTH=800u
-            TIMEOUT_MS 200 ODMA_HI 0x8803ffff ${_dump} MIPI_ERRORS 1 ARGS --csi-dma-fault write-error:42 LABEL fx1_regression)
+            TIMEOUT_MS 200 ODMA_HI 0x8803ffff ${_dump} MIPI_ERRORS 1 ARGS --csi-dma-fault write-error:43 LABEL fx1_regression)
         fx1_camera_direct_test(camera_direct_dump_stall SOURCE ${_cdir}/recover.c DEFINES CAM_CASE=13 CAM_FRAME_LENGTH=800u
             TIMEOUT_MS 320 ODMA_HI 0x8803ffff ${_dump} LABEL fx1_regression)
         fx1_camera_direct_test(camera_direct_sensor_faults SOURCE ${_cdir}/recover.c DEFINES CAM_CASE=20 CAM_FRAME_LENGTH=800u

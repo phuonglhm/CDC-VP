@@ -53,8 +53,8 @@ minutes.
 | `tpg_stall` | TPG 32×8 RAW12 | fixed TREADY pattern: the SOF beat refused 3 cycles, line 2 beat 3 refused 4, the EOL beat of line 4 refused 5, every beat of line 6 refused once; payload unchanged, refused beat held stable | seconds |
 | `tpg_abort` | TPG 32×8 RAW12 | `STREAM_CONFIG.axis_enable` 1→0 after line 3 beat 4: the held beats drain, then one null abort beat `KEEP=0x00, LAST=1, TUSER=0b10` | seconds |
 | `bfm_tail` | sensor BFM, RAW12 34×8, 2 lanes | 9 beats per line, the last one with 2 samples, `TKEEP=0x0f` | tens of seconds |
-| `bfm_crc` | sensor BFM | line 3 CRC corrupted: the capture is dropped, the stream ends the frame with a null abort beat (a CRC error is known only after the line, so line 3 may already have left whole); frame 2 is whole | tens of seconds |
-| `bfm_crc_last` | sensor BFM | the last line (7) with a bad CRC: all 72 payload beats leave correct, then the abort beat; frame 2 whole. Payload complete is not a validated frame | tens of seconds |
+| `bfm_crc` | sensor BFM | line 3 CRC corrupted: the capture is dropped, the stream ends the frame with the null abort beats of the sensor path, TID 0 then TID 1 (IP 1.2.0, MAS14 Figure 642; a CRC error is known only after the line, so line 3 may already have left whole); frame 2 is whole | tens of seconds |
+| `bfm_crc_last` | sensor BFM | the last line (7) with a bad CRC: all 72 payload beats leave correct, then the abort beats (TID 0, TID 1); frame 2 whole. Payload complete is not a validated frame | tens of seconds |
 | `bfm_wc` | sensor BFM | line 3 one byte short (WC 50, not a whole RAW12 pair): `TUSER[1]` on that line's last data beat | tens of seconds |
 
 Triggers and limits:

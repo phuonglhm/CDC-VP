@@ -76,6 +76,10 @@ void DphyRxWrapper::apply_pll_gate() {
     gated_ = off;
 }
 
+sc_dt::sc_logic DphyRxWrapper::clk_ulps_active_not() const {
+    return phy_->nc_u_mipi_4_rx_dphy_ns_ulpsactivenotclk.read();  // D74: observation only
+}
+
 DphyRxWrapper::~DphyRxWrapper() = default;
 
 }  // namespace fx1::csi2

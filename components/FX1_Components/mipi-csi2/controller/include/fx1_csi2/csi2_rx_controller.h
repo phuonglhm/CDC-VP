@@ -32,14 +32,27 @@ namespace fx1::csi2 {
 
 struct Csi2ControllerConfig {
     unsigned max_lanes = 4;                    // MAX_LANES build parameter: 1, 2 or 4
-    uint32_t ip_version = 0x00010100u;         // D01
+    uint32_t ip_version = 0x00010200u;         // IP_VERSION parameter (B0227/R74), IP 1.2.0
+    unsigned max_outstanding = 8;              // MAX_OUTSTANDING (B0227/R63), read back in DMA_ATTR
     unsigned gsp_fifo_depth = 8;               // SP_FIFO_DEPTH
-    unsigned exposure_count = 1;               // D09: linear build profile (only 1 supported)
+    // SENSOR_EXPOSURES (VP build parameter, migration Q2): 1 = single-exposure
+    // sensor, dual_vc = 0 on the sensor path, a capture closes at the Frame End
+    // of its only channel (CSR14 RD!G123); 2 = MAS14 literal, dual_vc = 1.
+    unsigned sensor_exposures = 1;
+    // TS_INCR (B0227/R42): ns per sys_clk cycle, unsigned 8.24 fixed point.
+    // 0x0400_0000 = 4 ns (250 MHz). Must match sys_clk_period (checked at build).
+    uint32_t ts_incr = 0x04000000u;
     sc_core::sc_time csr_latency = sc_core::SC_ZERO_TIME;
     sc_core::sc_time sys_clk_period = sc_core::sc_time(4, sc_core::SC_NS);  // sys_clk 250 MHz (C24)
     sc_core::sc_time mm_clk_period = sc_core::sc_time(5, sc_core::SC_NS);   // mm_aclk 200 MHz (M21)
     SysParams sys;                             // datapath capacities (C25, C27)
     DphyAdapterConfig phy;                     // P08: build-time PHY parameters
+    // Appended (V5.2): lite_aclk is TBD in MAS14 Table 6-1 (OQ9); VP value
+    // 100 MHz (migration D63). RST_TAIL (Block 11, sys_clk cycles) and
+    // IRQ_CLR_TIMEOUT (Block 14, lite_aclk cycles) are MAS14 parameters.
+    sc_core::sc_time lite_clk_period = sc_core::sc_time(10, sc_core::SC_NS);
+    unsigned rst_tail_cycles = 256;
+    unsigned irq_clr_timeout_cycles = 16;
 };
 
 // Bit numbers of IRQ_STATUS (workbook rows 106–129).
@@ -59,10 +72,11 @@ enum class Counter { Packet, Frame, Ecc1, Ecc2, Crc, FrameDrop, LaneAbort, AxiSl
 // of the DMA. The FX1 bus ignores extensions: these values are not observable
 // on the platform (M14).
 struct Csi2AxiExtension : tlm::tlm_extension<Csi2AxiExtension> {
-    uint8_t awid = 0;
+    uint8_t awid = 0;     // {stream, buffer}: 0/1 RAW, 2/3 metadata (B0227/R59)
     uint8_t awlen = 0;    // beats - 1
     uint8_t awsize = 3;   // 8 bytes per beat
     uint8_t awburst = 1;  // INCR
+    uint8_t awcache = 3;  // 4'b0011 (B1334/R53)
     uint8_t awqos = 0, awprot = 0;
     uint8_t last_wstrb = 0xFF;  // WSTRB of the last beat
     tlm::tlm_extension_base* clone() const override { return new Csi2AxiExtension(*this); }
@@ -103,12 +117,18 @@ public:
     // bits the datapath owns (reported as an error otherwise).
     void hw_set_ro(uint32_t offset, uint32_t mask, uint32_t value);
     bool hw_gsp_push(uint8_t vc, uint8_t dt, uint16_t data);  // false: FIFO full, entry lost
+    // Metadata payload word lost at the staging FIFO (BUFFER_STATUS bit 18; IRQ 13
+    // on the first loss after a soft reset only, RD!G121).
+    void hw_meta_overflow();
+    // TS_INCR consistency with the sys_clk period (B0227/R42): one LSB plus one
+    // time-resolution step of the period (V8: 224 MHz, 0x0476_DB6E, is accepted).
+    static bool ts_incr_matches(const sc_core::sc_time& period, uint32_t ts_incr);
     void hw_latch_timestamp();                                // capture opened
     void hw_latch_timestamp_ns(uint64_t ns);                  // same with an explicit counter value
     void hw_set_buffer(unsigned side, BufState s, uint16_t frame_id);
-    // DMA drain interface (M13, M16, M17). The DMA reports whether a capture
-    // is in flight; while one is, an abort or reset cause leaves a drain
-    // pending until hw_drain_complete().
+    // DMA drain interface (M13, M16, M17). The DMA reports whether a buffer is
+    // busy (ST_WRITE / ST_DRAIN / ST_ABORT); while one is, an abort or reset
+    // cause leaves a drain pending until hw_drain_complete().
     void hw_set_capture_in_flight(bool v) { capture_in_flight_ = v; }
     void hw_drain_complete();
     bool reset_drain_pending() const { return reset_drain_pending_; }
@@ -140,6 +160,18 @@ public:
     // X/Z sampled on the PPI of an enabled lane (diagnostic, not in the CSR map).
     uint64_t ppi_x_samples() const { return ppi_x_; }
 
+    // ---- IP boundary of Block 14 (AXI4-Lite subordinate, MAS14 Table 6-85,
+    // B1531/B1532, CSR14 Register_Description): one 32-bit access of the 12-bit
+    // address space. Address bits [1:0] are not decoded; wstrb selects the bytes
+    // written (a write with wstrb 0 changes nothing). 0x00..0xFF: OKAY, reserved
+    // offsets read 0 and ignore writes, WO registers read 0, RO fields ignore
+    // writes; 0x100..0xFFF: DECERR without effect. Reads have the register side
+    // effects (GENERIC_SHORT_PACKET pop, TIMESTAMP_LO shadow). csr_socket is the
+    // SoC adapter on top of this (TLM byte addressing; D42).
+    enum class AxiResp : uint8_t { Okay = 0, SlvErr = 2, DecErr = 3 };
+    AxiResp axil_write(uint32_t addr, uint32_t wdata, uint8_t wstrb);
+    AxiResp axil_read(uint32_t addr, uint32_t& rdata);
+
     // ---- observation for tests
     DphyAdapter& phy_adapter() { return adapter_; }
     uint32_t irq_status() const { return irq_status_; }
@@ -165,7 +197,8 @@ private:
     void start_reset(bool full);     // epoch, drain, PHY pulse for full
     void disable_cause();            // M16/M17
     void apply_phy_config();
-    bool suppressed() const;
+    bool suppressed() const;  // Reset Gate evt_block: gate_src or RST_TAIL (Block 11 events)
+    bool gate_src() const;    // soft_reset || PHY reset sequence || resetn held (state of other blocks)
     void update_irq() { irq_ev_.notify(sc_core::SC_ZERO_TIME); }
 
     // LM/PA event routing to the register file (IRQ, counters, status).
@@ -194,8 +227,9 @@ private:
         void sys_line_buffer_overflow() override;
         void sys_cdc_overflow() override;
         void sys_frame_dropped() override;
-        void sys_capture_start(uint16_t frame_id, uint64_t timestamp_ns) override;
-        void sys_capture_done() override;
+        void sys_capture_end(uint16_t frame_id, bool done, uint64_t timestamp_ns) override;
+        void sys_error_capture(uint32_t value) override;
+        void sys_meta_overflow() override;
         void sys_published(unsigned vc, const FrameInfo& info) override;
         void sys_resolution_mismatch(unsigned vc) override;
         void sys_err_wc_align() override;
@@ -206,17 +240,14 @@ private:
     struct DmaGlue : DmaEvents {
         Csi2RxController& c;
         explicit DmaGlue(Csi2RxController& ctl) : c(ctl) {}
-        BufState dma_buf_state(unsigned side) override { return c.buf_[side & 1]; }
         void dma_set_buffer(unsigned side, BufState s, uint16_t frame_id) override;
         void dma_set_last_valid_line(unsigned side, uint16_t line) override;
         void dma_set_active_buffer(unsigned side) override;
         void dma_busy(bool busy) override;
-        bool dma_claim_blocked() override { return c.reset_in_progress(); }
         void dma_buf_done(bool ok, uint32_t epoch) override;
         void dma_overflow(uint32_t epoch) override;
         void dma_axi_error(uint8_t awid, uint8_t resp, uint32_t addr, uint32_t epoch) override;
     };
-    void error_capture(int vc);
     void update_sys_config();
     uint64_t timestamp_ns() const;
 
@@ -225,13 +256,26 @@ private:
     void byteclk_monitor();
     void stopstate_monitor();
     void sys_thread();
-    void dma_thread();
+    void dma_thread();          // AXI Engine: one of MAX_OUTSTANDING write lanes (mm_aclk)
+    sc_core::sc_time w_free_;   // the W channel carries one burst at a time, in AW order (B1387)
+    bool axi_fault_latched_ = false;  // AXI_FAULT_TRACE / ADDR hold the first fault since soft_reset
 
     DphyRxWrapper& w_;
     Csi2ControllerConfig cfg_;
     DphyAdapter adapter_;
 
     bool in_reset_ = false;
+    // V5.2 Reset Gate (MAS14 B1136-B1140): events stay blocked until this time,
+    // RST_TAIL sys_clk cycles after soft_reset and the PHY reset sequence have
+    // both been released; 0 after resetn.
+    sc_core::sc_time tail_end_ = sc_core::SC_ZERO_TIME;
+    // V5.2 (B1489): extra write-response delay of the IRQ_STATUS write being served.
+    sc_core::sc_time resp_hold_ = sc_core::SC_ZERO_TIME;
+    void phy_status_method();
+    void request_phy_reset();
+    void warn_map_under_tpg();
+    bool map_tpg_warned_ = false;
+    bool phy_seq_pending_ = false;  // a PHY reset sequence whose end restarts the tail
     uint32_t epoch_ = 0;
     sc_core::sc_time ts_base_;  // timestamp counter origin (C07)
 
@@ -240,7 +284,10 @@ private:
     uint32_t stream_config_ = 0, expected_resolution_ = 0, global_irq_enable_ = 0, irq_enable_ = 0;
     uint32_t metadata_record_id_ = 0, dma_control_ = 0, dma_buf0_ = 0, dma_buf1_ = 0, dma_size_ = 0;
     uint32_t dma_attr_ = 0, line_pitch_ = 0, tpg_control_ = 0, tpg_resolution_ = 0, tpg_blanking_ = 0;
-    uint32_t emb_cfg0_ = 0, emb_cfg1_ = 0;
+    uint32_t emb_cfg0_ = 0, emb_cfg1_ = 0, meta_area_size_ = 0;
+    bool dt_conflict_ = false;  // CORE_STATUS.dt_conflict, sticky (D05)
+    uint32_t phy_rw_mask() const;
+    void update_dt_conflict();
 
     // hardware-owned state
     std::array<uint32_t, 0x100 / 4> ro_{};  // latched RO words written through hw_set_ro
@@ -252,7 +299,7 @@ private:
     uint32_t ts_lo_ = 0, ts_hi_ = 0, ts_hi_shadow_ = 0;
     std::array<BufState, 2> buf_{BufState::HwOwned, BufState::HwOwned};
     uint8_t lane_sot_err_ = 0, lane_sot_sync_err_ = 0;
-    std::array<bool, 4> stop_prev_{};
+    bool cl_stop_prev_ = false;  // PHY_STATUS.cl_stopstate on the last edge (IRQ 11, V5.3)
 
     bool capture_in_flight_ = false, reset_drain_pending_ = false, disable_drain_pending_ = false;
 

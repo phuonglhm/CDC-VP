@@ -26,7 +26,7 @@ static int stream_set(fx1_camera* cam, int enable, int raw16)
 {
     const uint32_t cur = fx1_read32(FX1_MIPI_CSR_BASE + FX1_CSI2_STREAM_CONFIG);
     if (cur & FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK) {
-        const int cur_raw16 = !(cur & FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);
+        const int cur_raw16 = (cur & FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK) != 0;  /* CSR14: 1 = RAW16 */
         const int rc = fx1_csi2_stream_config(&cam->csi, 0, cur_raw16);
         if (rc != FX1_CSI2_OK) return rc;
     }
@@ -104,8 +104,14 @@ int fx1_camera_configure(fx1_camera* cam, const fx1_camera_cfg* c)
     if ((cam->ing_ready ? stream_set(cam, 0, 0) : fx1_csi2_stream_config(&cam->csi, 0, 0)) != FX1_CSI2_OK)
         return FX1_CAMERA_EDEV;
     fx1_write32(FX1_MIPI_CSR_BASE + FX1_CSI2_EXPECTED_RESOLUTION, (c->height << 16) | c->width);
-    const fx1_csi2_dma_cfg d = {{c->csi_side[0], c->csi_side[1]}, c->csi_side_size, (uint16_t)(2u * c->width), 0u,
-                                255u, 0u, 0u, 0u, 1u /* RAW16 */, 1u /* release with error */};
+    const fx1_csi2_dma_cfg d = {.base = {c->csi_side[0], c->csi_side[1]},
+                                .size = c->csi_side_size,
+                                .meta_area_size = c->csi_meta_size ? c->csi_meta_size : FX1_CSI2_META_AREA_MIN,
+                                .bytes_per_line = (uint16_t)(2u * c->width),
+                                .line_padding = 0u,
+                                .max_burst_len = 255u,
+                                .raw16 = 1u,             /* RAW16 */
+                                .release_on_error = 1u}; /* release with error */
     if (fx1_csi2_dma_config(&cam->csi, &d) != FX1_CSI2_OK) return FX1_CAMERA_EDEV;
     if (fx1_csi2_irq_enable(&cam->csi, CSI_BUF_DONE_OK | CSI_BUF_DONE_ERR | CSI_FRAME_DROPPED | CSI_AXI_WRITE_ERROR) !=
         FX1_CSI2_OK)
@@ -198,11 +204,35 @@ static int configure_direct(fx1_camera* cam)
     return FX1_CAMERA_OK;
 }
 
+/* MAS step 13 budget (M99-050): the first HS burst of a non-continuous clock
+ * lane can come a frame period after stream-on, so the wait covers two frame
+ * periods of the programmed timing (line_length x frame_length at the VP
+ * sensor's 200 MHz pixel clock) plus the sensor's start-up margin. */
+#define FX1_CAMERA_SENSOR_PIXEL_MHZ 200u
+#define FX1_CAMERA_STREAM_READY_MARGIN_US 1000u
+
+static uint32_t stream_ready_budget_us(const fx1_camera_cfg* c)
+{
+    const uint32_t frame_us = ((uint32_t)c->line_length * c->frame_length) / FX1_CAMERA_SENSOR_PIXEL_MHZ; /* <= 21.5 s */
+    return 2u * frame_us + FX1_CAMERA_STREAM_READY_MARGIN_US;
+}
+
 int fx1_camera_start(fx1_camera* cam)
 {
     if (!cam || cam->state != 1 || stopping(cam)) return FX1_CAMERA_ESTATE;
     if (!is_direct(cam) && fx1_csi2_dma_start(&cam->csi) != FX1_CSI2_OK) return FX1_CAMERA_EDEV;
-    if (!cam->cfg.tpg && fx1_ccs_stream(&cam->sensor, 1) != FX1_CCS_OK) return FX1_CAMERA_EDEV;
+    if (!cam->cfg.tpg) {
+        if (fx1_ccs_stream(&cam->sensor, 1) != FX1_CCS_OK) return FX1_CAMERA_EDEV;
+        /* MAS14 B1592 (step 13): HS clock seen and active_lanes_applied =
+         * active_lanes. The TPG skips it (B1594). On a failure the manager
+         * stays configured (state 1), the sensor possibly streaming:
+         * fx1_camera_stop cleans up. */
+        const int rc = fx1_csi2_wait_stream_ready(&cam->csi, stream_ready_budget_us(&cam->cfg));
+        if (rc != FX1_CSI2_OK) {
+            ++cam->stats.timeouts;
+            return rc == FX1_CSI2_ETIMEDOUT ? FX1_CAMERA_ETIMEOUT : FX1_CAMERA_EDEV;
+        }
+    }
     cam->state = 2;
     return FX1_CAMERA_OK;
 }
@@ -280,8 +310,27 @@ static int hand_over(fx1_camera* cam)
     const unsigned side = (unsigned)s;
     const uint32_t src = cam->cfg.csi_side[side];
     const uint32_t words = cam->cfg.width * cam->cfg.height / 2u;
-    fx1_camera_frame f = {cam->side_capture[side], side, cam->side_frame_id[side], 0, input, 0, 0, 0, 0, 0,
-                          cam->cfg.width, cam->cfg.height, FX1_CAMERA_PATH_MEMORY, 0, 0, 0, 0};
+    /* Field by field: a zero initializer of this struct would need memset,
+     * which the freestanding images do not have. */
+    fx1_camera_frame f;
+    f.capture = cam->side_capture[side];
+    f.csi_side = side;
+    f.csi_frame_id = cam->side_frame_id[side];
+    f.isp_seq = 0;
+    f.isp_input = input;
+    f.isp_output = 0;
+    f.zero_copy = 0;
+    f.isp_in = 0;
+    f.y = f.uv = 0;
+    f.width = cam->cfg.width;
+    f.height = cam->cfg.height;
+    f.path = FX1_CAMERA_PATH_MEMORY;
+    f.capture_seq = 0;
+    f.epoch = 0;
+    f.ts_ns = 0;
+    f.isp_frame = 0;
+    f.meta_valid = cam->side_meta_ok[side];
+    f.meta = cam->side_meta[side]; /* the side's snapshot; meaningful when meta_valid */
     fx1_dma_complete((const volatile void*)(uintptr_t)src, words * 4u, FX1_DMA_FROM_DEVICE);
     if (cam->cfg.capture_hook) cam->cfg.capture_hook(cam->cfg.hook_ctx, src, f.capture, f.csi_frame_id);
     if (cam->cfg.bits == 12) { /* zero-copy: the ISP reads the side */
@@ -460,10 +509,20 @@ unsigned fx1_camera_poll(fx1_camera* cam)
         fresh_id[1] = ti;
     }
     for (unsigned k = 0; k < nfresh; ++k) {
+        const unsigned s = fresh[k];
         ++cam->stats.csi_ok;
-        cam->side_state[fresh[k]] = SIDE_WAIT;
-        cam->side_capture[fresh[k]] = ++cam->capture_seq;
-        cam->side_frame_id[fresh[k]] = fresh_id[k];
+        cam->side_state[s] = SIDE_WAIT;
+        cam->side_capture[s] = ++cam->capture_seq;
+        cam->side_frame_id[s] = fresh_id[k];
+        /* Metadata snapshot (V6.1): the lead channel's record, written before
+         * the side became SW_OWNED_VALID, copied now so the frame keeps it
+         * whatever later reuses the side. It must name the side's capture. */
+        const uint32_t meta = cam->cfg.csi_meta_size ? cam->cfg.csi_meta_size : FX1_CSI2_META_AREA_MIN;
+        const uintptr_t rec = (uintptr_t)cam->cfg.csi_side[s] + fx1_csi2_meta_offset(cam->cfg.csi_side_size, meta, 0);
+        fx1_dma_complete((const volatile void*)rec, FX1_CSI2_META_RECORD_WORDS * 4u, FX1_DMA_FROM_DEVICE);
+        cam->side_meta_ok[s] = fx1_csi2_meta_read((const volatile void*)rec, &cam->side_meta[s]) == FX1_CSI2_OK &&
+                               cam->side_meta[s].frame_id == fresh_id[k] && cam->side_meta[s].vc == 0;
+        if (!cam->side_meta_ok[s]) ++cam->stats.meta_mismatch;
     }
     while (hand_over(cam)) {
     }

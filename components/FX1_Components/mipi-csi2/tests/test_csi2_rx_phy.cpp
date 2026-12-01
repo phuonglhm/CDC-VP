@@ -302,7 +302,7 @@ struct Tb : sc_core::sc_module {
         CHECK(rd(FX1_CSI2_IRQ_STATUS) & (1u << IRQ_FRAME_DROPPED));
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & (1u << IRQ_FRAME_RECEIVED), 0u);
         CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 0u);
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 1u);  // every ended capture, dropped too (CSR14 RD!G87)
         CHECK(axis.abort_beats() >= 1);
         wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
         // (b) single-bit header error: corrected, line intact.
@@ -340,10 +340,11 @@ struct Tb : sc_core::sc_module {
         CHECK_EQ(sink.lines.size(), before);
         send(bfm::short_packet(0, bfm::DT_FE, 2), n);
         CHECK(rd(FX1_CSI2_IRQ_STATUS) & (1u << IRQ_FRAME_LEVEL_ERR_VC0));  // abort inside the open frame
-        // (e) packet on VC1 (linear profile): dropped, no error interrupt.
+        // (e) packet on VC2 (unsupported channel; VC0 and VC1 are supported in
+        // IP 1.2.0): dropped, no error interrupt.
         wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
-        send(bfm::short_packet(1, bfm::DT_FS, 1), n);
-        send(bfm::long_packet(1, bfm::DT_RAW10, line_payload(32, true, 5)), n);
+        send(bfm::short_packet(2, bfm::DT_FS, 1), n);
+        send(bfm::long_packet(2, bfm::DT_RAW10, line_payload(32, true, 5)), n);
         CHECK(rd(FX1_CSI2_CORE_STATUS) & FX1_CSI2_CORE_STATUS_VC_UNSUPPORTED_SEEN_MASK);
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & kErrorIrqs, 0u);
         // (f) recovery: a clean frame afterwards, whole at the ISP.
@@ -354,8 +355,8 @@ struct Tb : sc_core::sc_module {
         CHECK(stream_lines(axis, from) == lines);
         CHECK(axis.lines()[from].sof);
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & (kErrorIrqs | (1u << IRQ_RESOLUTION_MISMATCH)), 0u);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 1u);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 2u);  // captures 1 and 2 (D06: ended = delivered + dropped)
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 3u);       // captures 1, 2 (dropped) and 3 (RD!G87)
+        CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 2u);  // captures 1 and 2
         CHECK(axis.violations().empty());
     }
 
@@ -386,7 +387,7 @@ struct Tb : sc_core::sc_module {
         const auto l3 = send_frame(n, 640, 3, true, 3);
         CHECK(stream_lines(axis, from3) == l3);
         CHECK(axis.lines()[from3].sof);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u);
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 3u);  // the dropped capture counts too (RD!G87)
         CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);
         CHECK(axis.violations().empty());
         CHECK_EQ(ctl.lane_management().dropped_bytes(), 0u);
@@ -424,21 +425,26 @@ struct Tb : sc_core::sc_module {
                     (sc_core::sc_time_stamp() - t1).to_seconds() * 1e9);
         // The stop is in progress until the drop sequence has run and the abort
         // of the stream master has completed (C37): with the ISP stalled it
-        // cannot complete, the held beat stays valid.
+        // cannot complete, the held beat stays valid. The stop latch is internal
+        // (V5.1, MAS14 B1497): CORE_STATUS.reset_in_progress stays 0 meanwhile,
+        // the VP observer reads the latch.
         const uint32_t rip = FX1_CSI2_CORE_STATUS_RESET_IN_PROGRESS_MASK;
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK(ctl.sys_datapath().stop_pending());
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);
         while (!sent) wait(100, SC_NS);
         wait(500, SC_NS);
-        CHECK(rd(FX1_CSI2_CORE_STATUS) & rip);
+        CHECK(ctl.sys_datapath().stop_pending());
+        CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & rip, 0u);
         CHECK(ctl.sys_datapath().axis_master().tvalid());
         CHECK_EQ(axis.abort_beats(), 0u);
         stall = false;
-        CHECK(poll(FX1_CSI2_CORE_STATUS, rip, 0, sc_time(10, SC_NS), 100));
-        CHECK(axis.abort_beats() >= 1);  // accepted before busy cleared
+        for (unsigned k = 0; k < 100 && ctl.sys_datapath().stop_pending(); ++k) wait(10, SC_NS);
+        CHECK(!ctl.sys_datapath().stop_pending());
+        CHECK(axis.abort_beats() >= 1);  // accepted before the stop completed
         wait(1, SC_US);
         send(bfm::short_packet(0, bfm::DT_FE, 1), n);  // FE of the interrupted frame
         CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 0u);
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 1u);  // the dropped capture ended (RD!G87)
         CHECK(axis.abort_beats() >= 1);
         const size_t from = axis.lines().size();
         const auto lines = send_frame(n, 8, 1, true, 2);
@@ -446,7 +452,7 @@ struct Tb : sc_core::sc_module {
         unsigned sof = 0;
         for (size_t i = from; i < axis.lines().size(); ++i) sof += axis.lines()[i].sof;
         CHECK(sof == 1 && axis.lines().size() > from && axis.lines()[from].sof);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 1u);
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u);
         CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);
         // Idle pulse: nothing to drop; the next frame is delivered.
         const uint64_t aborts = axis.abort_beats();
@@ -457,7 +463,7 @@ struct Tb : sc_core::sc_module {
         const size_t from2 = axis.lines().size();
         const auto l2 = send_frame(n, 8, 1, true, 3);
         CHECK(stream_lines(axis, from2) == l2);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u);
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 3u);
         CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);
         CHECK(axis.violations().empty());
     }
@@ -473,6 +479,7 @@ struct Tb : sc_core::sc_module {
         wr(FX1_CSI2_DMA_BUFFER0_ADDR, b0);
         wr(FX1_CSI2_DMA_BUFFER1_ADDR, b1);
         wr(FX1_CSI2_DMA_BUFFER_SIZE, size);
+        wr(FX1_CSI2_META_AREA_SIZE, 0x80);  // IP 1.2.0: the record needs a metadata area
         wr(FX1_CSI2_LINE_PITCH, (2 * w) | (16u << FX1_CSI2_LINE_PITCH_LINE_PADDING_SHIFT));
         wr(FX1_CSI2_DMA_ATTR, 0xFFu << FX1_CSI2_DMA_ATTR_MAX_BURST_LEN_SHIFT);
         wr(FX1_CSI2_DMA_CONTROL, FX1_CSI2_DMA_CONTROL_DMA_ENABLE_MASK | FX1_CSI2_DMA_CONTROL_DMA_START_MASK |
@@ -501,11 +508,20 @@ struct Tb : sc_core::sc_module {
                  (1u << IRQ_BUF_DONE_OK) | (1u << IRQ_FRAME_RECEIVED));
         CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 1u);
         CHECK_EQ(rd(FX1_CSI2_DMA_STATUS), 0u);  // not busy, active_buffer 0
+        unsigned records = 0;
         for (const auto& wlog : ddr.log) {
+            if (wlog.awid >= 2) {  // the metadata record: ID {1, buffer 0}, 5 beats at B + 2R
+                ++records;
+                CHECK_EQ(wlog.awid, 2u);
+                CHECK_EQ(wlog.awlen, 4u);
+                CHECK_EQ(wlog.addr, b0 + 2u * size);
+                continue;
+            }
             CHECK_EQ(wlog.awid, 0u);
             CHECK_EQ(wlog.len, 2u * w);  // one burst per line (16 beats)
             CHECK_EQ(wlog.awlen, 15u);
         }
+        CHECK_EQ(records, 1u);
         // Frame 2 -> side 1; frame 3 -> both sides owned: dropped, nothing written.
         wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
         frame(2, 10);
@@ -521,12 +537,13 @@ struct Tb : sc_core::sc_module {
         CHECK(check_side(b0, 0) && check_side(b1, 10));  // nothing overwritten
         // Release side 0 by the CSR: frame 4 lands there.
         wr(FX1_CSI2_BUFFER_RELEASE, FX1_CSI2_BUFFER_RELEASE_RELEASE_BUF0_MASK);
+        wait(20, SC_NS);  // applied by the Buffer FSM at the next sys_clk edge (B1411)
         CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0x4u);
         frame(4, 30);
         CHECK(check_side(b0, 30));
         CHECK_EQ(rd(FX1_CSI2_FRAME_ID), (2u << 16) | 4u);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 3u);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);  // 4 captures = 3 delivered + 1 dropped (D06)
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 4u);       // every ended capture (RD!G87)
+        CHECK_EQ(rd(FX1_CSI2_FRAME_DROP_COUNT), 1u);  // the one with no free side (dma_drop)
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & (1u << IRQ_RESOLUTION_MISMATCH), 0u);
         check_clean_dma();
         // M09 (review M4a F2): dma_format / stream_format are changed only with
@@ -553,10 +570,11 @@ struct Tb : sc_core::sc_module {
         const uint32_t b0 = 0x80000000u, b1 = 0x80100000u;
         bool stall = true;
         axis.set_ready([&](uint64_t) { return !stall; });
-        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK | FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);
+        wr(FX1_CSI2_STREAM_CONFIG, FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK);  // enabled, packed (CSR14 format 0)
         wr(FX1_CSI2_DMA_BUFFER0_ADDR, b0);
         wr(FX1_CSI2_DMA_BUFFER1_ADDR, b1);
         wr(FX1_CSI2_DMA_BUFFER_SIZE, 0x1000);
+        wr(FX1_CSI2_META_AREA_SIZE, 0x80);  // IP 1.2.0: the record needs a metadata area
         wr(FX1_CSI2_LINE_PITCH, bpl);
         wr(FX1_CSI2_DMA_ATTR, 0xFFu << FX1_CSI2_DMA_ATTR_MAX_BURST_LEN_SHIFT);
         wr(FX1_CSI2_DMA_CONTROL, FX1_CSI2_DMA_CONTROL_DMA_ENABLE_MASK | FX1_CSI2_DMA_CONTROL_DMA_START_MASK);
@@ -572,7 +590,9 @@ struct Tb : sc_core::sc_module {
         frame(1, 0, l1);
         frame(2, 10, l2);
         wait(2, SC_US);
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 0u);  // data still behind the stalled ISP
+        // Both captures ended at their Frame End (RD!G87); their buffers are not
+        // complete while the data is still behind the stalled ISP.
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u);
         CHECK_EQ(rd(FX1_CSI2_BUFFER_OWNERSHIP), 0u);
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & (1u << IRQ_BUF_DONE_OK), 0u);
         stall = false;
@@ -600,6 +620,7 @@ struct Tb : sc_core::sc_module {
         wr(FX1_CSI2_DMA_BUFFER0_ADDR, b0);
         wr(FX1_CSI2_DMA_BUFFER1_ADDR, b1);
         wr(FX1_CSI2_DMA_BUFFER_SIZE, 0x1000);
+        wr(FX1_CSI2_META_AREA_SIZE, 0x80);  // IP 1.2.0: the record needs a metadata area
         wr(FX1_CSI2_LINE_PITCH, bpl);
         wr(FX1_CSI2_DMA_ATTR, 0xFFu << FX1_CSI2_DMA_ATTR_MAX_BURST_LEN_SHIFT);
         wr(FX1_CSI2_DMA_CONTROL, FX1_CSI2_DMA_CONTROL_DMA_ENABLE_MASK | FX1_CSI2_DMA_CONTROL_DMA_START_MASK);
@@ -618,8 +639,10 @@ struct Tb : sc_core::sc_module {
         CHECK(ok);
         CHECK(ddr.untouched(b0 + h * bpl, 0x1000 - h * bpl) && ddr.untouched(b1 + h * bpl, 0x1000 - h * bpl));
         CHECK_EQ(rd(FX1_CSI2_FRAME_ID), (2u << 16) | 1u);
-        // Every TPG capture ended once: 2 delivered, the rest dropped (both sides owned).
-        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u);
+        // Every TPG capture ended once: 2 into DDR, the rest dma_drop (both sides
+        // owned); FRAME_COUNT counts them all (RD!G87).
+        CHECK(rd(FX1_CSI2_FRAME_DROP_COUNT) >= 1u);
+        CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u + rd(FX1_CSI2_FRAME_DROP_COUNT));
         CHECK_EQ(rd(FX1_CSI2_PACKET_COUNT), 0u);
         CHECK_EQ(rd(FX1_CSI2_DMA_STATUS) & FX1_CSI2_DMA_STATUS_DMA_BUSY_MASK, 0u);
     }
@@ -647,6 +670,7 @@ struct Tb : sc_core::sc_module {
         c.base[0] = 0x80000000u;
         c.base[1] = 0x80100000u;
         c.size = 0x10000;
+        c.meta_area_size = FX1_CSI2_META_AREA_MIN;  // IP 1.2.0 layout: 2 x (R + M) per buffer
         c.bytes_per_line = static_cast<uint16_t>(bpl);
         c.max_burst_len = 255;
         c.raw16 = 1;
@@ -660,7 +684,8 @@ struct Tb : sc_core::sc_module {
         wait(1, SC_US);
         unsigned writes = 0;
         if (inject_error)
-            ddr.hook = [&](tlm::tlm_generic_payload&) {
+            ddr.hook = [&](tlm::tlm_generic_payload& p) {
+                if (auto* e = p.get_extension<Csi2AxiExtension>(); e && e->awid >= 2) return tlm::TLM_OK_RESPONSE;  // metadata
                 ++writes;
                 return writes == h + 2 ? tlm::TLM_GENERIC_ERROR_RESPONSE : tlm::TLM_OK_RESPONSE;  // frame 2, line 1
             };
@@ -670,8 +695,11 @@ struct Tb : sc_core::sc_module {
             send(bfm::short_packet(0, bfm::DT_FS, f), n);
             for (unsigned y = 0; y < h; ++y) send(bfm::long_packet(0, bfm::DT_RAW10, line_payload(w, true, seed + y)), n);
             send(bfm::short_packet(0, bfm::DT_FE, f), n);
-            // Interrupt service: wait for the line, read and clear, handle the side.
-            for (unsigned k = 0; k < 200 && !irq.read(); ++k) wait(50, SC_NS);
+            // Interrupt service: frame_received comes at the capture's end, the
+            // buffer completion after its last write response (MAS14 B1382):
+            // wait for BUF_DONE, read and clear, handle the side.
+            const uint32_t done_bits = (1u << IRQ_BUF_DONE_OK) | (1u << IRQ_BUF_DONE_ERR);
+            for (unsigned k = 0; k < 400 && !(rd(FX1_CSI2_IRQ_STATUS) & done_bits); ++k) wait(50, SC_NS);
             CHECK(irq.read());
             const uint32_t pending = fx1_csi2_irq_handle(&dev);
             wait(10, SC_NS);
@@ -702,6 +730,7 @@ struct Tb : sc_core::sc_module {
                 CHECK(fx1_csi2_buffer_release(&dev, side) == FX1_CSI2_OK);
             }
         }
+        wait(100, SC_NS);  // a release takes effect at the next sys_clk edge (B1411)
         CHECK_EQ(ok_frames, inject_error ? 2u : 3u);
         CHECK_EQ(err_frames, inject_error ? 1u : 0u);
         fx1_csi2_status st{};
@@ -745,11 +774,12 @@ struct Tb : sc_core::sc_module {
         CHECK(stream_lines(axis) == lines);
         CHECK_EQ(axis.lines().size(), 4u);
         if (axis.lines().size() == 4)
-            CHECK(axis.lines()[0].sof && !axis.lines()[1].sof && axis.lines()[2].sof && !axis.lines()[3].sof);
+            // D11: frame 1 starts with an empty image packet, which consumed its SOF.
+            CHECK(!axis.lines()[0].sof && !axis.lines()[1].sof && axis.lines()[2].sof && !axis.lines()[3].sof);
         CHECK_EQ(rd(FX1_CSI2_FRAME_COUNT), 2u);
         CHECK_EQ(rd(FX1_CSI2_VC0_IMAGE_INFO1), (2u << 16) | 40u);  // the empty packets are not lines
         CHECK_EQ(rd(FX1_CSI2_PACKET_COUNT), 6u);                   // but they are packets
-        CHECK_EQ(unsigned(ctl.packet_analyzer().context(0).line_count), 2u);  // Frame Supervisor: real lines only
+        CHECK_EQ(unsigned(ctl.packet_analyzer().context(0).line_count), 3u);  // Frame Supervisor: every image packet (D11)
         CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & (1u << IRQ_RESOLUTION_MISMATCH), 0u);
         check_clean();
     }
@@ -760,28 +790,29 @@ struct Tb : sc_core::sc_module {
         const unsigned n = 4;
         bring_up(n);
         wr(FX1_CSI2_TPG_RESOLUTION, (8u << 16) | 32u);
-        // tpg_dual_vc_en is stored but unsupported in the linear build (C28): a
-        // VP warning, and the generator still emits VC0 only (TID 0).
+        // tpg_dual_vc_en (MAS14 B0555): VC0 row N, VC1 row N, ... with the same
+        // content; one capture per frame pair, TID = VC (vc_exposure_map = 0).
         const int warn0 = sc_core::sc_report_handler::get_count("fx1/csi2/ctrl");
         wr(FX1_CSI2_TPG_CONTROL, FX1_CSI2_TPG_CONTROL_TPG_ENABLE_MASK | FX1_CSI2_TPG_CONTROL_TPG_PIXEL_FORMAT_MASK |
                                      FX1_CSI2_TPG_CONTROL_TPG_DUAL_VC_EN_MASK);
-        CHECK_EQ(sc_core::sc_report_handler::get_count("fx1/csi2/ctrl"), warn0 + 1);
+        CHECK_EQ(sc_core::sc_report_handler::get_count("fx1/csi2/ctrl"), warn0);  // supported: no warning
         CHECK(rd(FX1_CSI2_TPG_CONTROL) & FX1_CSI2_TPG_CONTROL_TPG_DUAL_VC_EN_MASK);
         CHECK(poll(FX1_CSI2_CORE_STATUS, FX1_CSI2_CORE_STATUS_ACTIVE_SRC_MASK | FX1_CSI2_CORE_STATUS_SRC_SWITCH_PENDING_MASK,
                    FX1_CSI2_CORE_STATUS_ACTIVE_SRC_MASK, sc_time(100, SC_NS), 20));
-        wait(1, SC_US);  // a 32x8 frame is 66 sys_clk cycles
+        wait(2, SC_US);  // a dual 32x8 frame is ~132 sys_clk cycles
         wr(FX1_CSI2_TPG_CONTROL, 0);  // stop at the end of the frame in progress
         CHECK(poll(FX1_CSI2_CORE_STATUS, FX1_CSI2_CORE_STATUS_ACTIVE_SRC_MASK, 0, sc_time(100, SC_NS), 50));
         wait(200, SC_NS);  // the tail of the last frame leaves Format Bridge and the stream master
         const uint32_t tpg_frames = rd(FX1_CSI2_FRAME_COUNT);
         CHECK(tpg_frames >= 3);
-        CHECK_EQ(axis.lines().size(), 8u * tpg_frames);  // whole frames only
+        CHECK_EQ(axis.lines().size(), 16u * tpg_frames);  // whole captures only: 8 rows x 2 exposures
         bool exact = true;
         for (size_t i = 0; i < axis.lines().size(); ++i) {
+            const unsigned row = (i / 2) % 8;
             std::vector<uint16_t> px(32);
-            for (unsigned x = 0; x < 32; ++x) px[x] = tpg_oracle(x, i % 8, 32, true);
-            exact &= axis.lines()[i].bytes == bfm::pack_raw10(px) && axis.lines()[i].sof == (i % 8 == 0) &&
-                     axis.lines()[i].tid == 0;
+            for (unsigned x = 0; x < 32; ++x) px[x] = tpg_oracle(x, row, 32, true);
+            exact &= axis.lines()[i].bytes == bfm::pack_raw10(px) && axis.lines()[i].sof == (row == 0) &&
+                     axis.lines()[i].tid == i % 2;
         }
         CHECK(exact);
         CHECK_EQ(rd(FX1_CSI2_PACKET_COUNT), 0u);
@@ -903,14 +934,127 @@ struct Tb : sc_core::sc_module {
         fx1_csi2_dev dev{};
         CHECK(fx1_csi2_probe(&dev, &hal) == FX1_CSI2_OK);
         const uint64_t resets0 = ctl.lane_management().resets();
+        const uint32_t align0 = rd(FX1_CSI2_LANE_ALIGN_STATUS);
         CHECK(fx1_csi2_soft_reset(&dev, 100) == FX1_CSI2_ENOCLK);
         CHECK(ctl.lane_management().resets() == resets0);  // not applied: no edge
         CHECK_EQ(rd(FX1_CSI2_CORE_STATUS) & FX1_CSI2_CORE_STATUS_RESET_IN_PROGRESS_MASK, 0u);
-        tx.clock_start();  // the pending request is applied by the first edge
+        CHECK_EQ(rd(FX1_CSI2_LANE_ALIGN_STATUS), align0);  // Lane Management status kept (D53)
+        // CSR14 RD!G8 / MAS14 B0246 (D53, C20 deferral removed): the assertion
+        // never reaches Lane Management; the clock restarting later does not
+        // apply it either.
+        tx.clock_start();
         wait(1, SC_US);
-        CHECK(ctl.lane_management().resets() > resets0);
+        CHECK(ctl.lane_management().resets() == resets0);
         const auto lines = send_frame(4, 32, 2, true);
         CHECK(sink.lines == lines);
+    }
+
+    // Found by bring-up step 13 (M99-050, fx1_regression_camera_mgr_direct_stop_no_fe):
+    // a soft_reset issued while the byte clock is stopped does not reach Lane
+    // Management (D53), which keeps its lane count; PROTOCOL_CONFIG.
+    // active_lanes_applied is the level read-back of that register (B0379,
+    // B1500) and must keep showing it, before and after the clock restarts.
+    void soft_reset_noclk_applied() {
+        bring_up(4);  // clock lane in HS: 4 lanes adopted (checked in bring_up)
+        tx.clock_stop();
+        CHECK(poll(FX1_CSI2_PHY_STATUS, FX1_CSI2_PHY_STATUS_CL_STOPSTATE_MASK, FX1_CSI2_PHY_STATUS_CL_STOPSTATE_MASK,
+                   sc_time(100, SC_NS), 100));
+        auto applied = [this] {
+            return (rd(FX1_CSI2_PROTOCOL_CONFIG) & FX1_CSI2_PROTOCOL_CONFIG_ACTIVE_LANES_APPLIED_MASK) >>
+                   FX1_CSI2_PROTOCOL_CONFIG_ACTIVE_LANES_APPLIED_SHIFT;
+        };
+        CHECK_EQ(applied(), 3u);
+        fx1_csi2_hal hal{&Tb::hal_read32, &Tb::hal_write32, &Tb::hal_delay_us, this};
+        fx1_csi2_dev dev{};
+        CHECK(fx1_csi2_probe(&dev, &hal) == FX1_CSI2_OK);
+        const uint64_t resets0 = ctl.lane_management().resets();
+        CHECK(fx1_csi2_soft_reset(&dev, 100) == FX1_CSI2_ENOCLK);
+        CHECK(ctl.lane_management().resets() == resets0);
+        CHECK_EQ(applied(), 3u);  // the value Lane Management still uses
+        dev.lanes = 4;            // the PHY runs 4 lanes (started by bring_up)
+        tx.clock_start();
+        CHECK(fx1_csi2_wait_stream_ready(&dev, 100) == FX1_CSI2_OK);  // step 13 confirms it
+        CHECK_EQ(applied(), 3u);
+        const auto lines = send_frame(4, 32, 4, true);
+        CHECK(sink.lines == lines);
+    }
+
+    // V5.3, CSR14 RD!G119: IRQ 11 is the rising edge of PHY_STATUS.cl_stopstate,
+    // the clock lane entering Stop State. Data lanes returning to Stop State at
+    // the end of every burst, with the clock lane in HS, raise nothing (their
+    // Stop State is in LANE_STATUS only); stopping the clock raises it once.
+    void stop_state_irq() {
+        bring_up(4);  // clock lane in HS, IRQ_STATUS cleared
+        const uint32_t ss = 1u << IRQ_STOP_STATE;
+        CHECK_EQ(rd(FX1_CSI2_PHY_STATUS) & FX1_CSI2_PHY_STATUS_CL_STOPSTATE_MASK, 0u);
+        wr(FX1_CSI2_IRQ_STATUS, ss);
+        send(bfm::short_packet(0, bfm::DT_FS, 1), 4);
+        send(bfm::long_packet(0, bfm::DT_RAW10, line_payload(32, true, 0)), 4);
+        send(bfm::short_packet(0, bfm::DT_FE, 1), 4);
+        CHECK_EQ(rd(FX1_CSI2_LANE_STATUS) & 0x01010101u, 0x01010101u);  // data lanes back in Stop State
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & ss, 0u);
+        tx.clock_stop();
+        CHECK(poll(FX1_CSI2_PHY_STATUS, FX1_CSI2_PHY_STATUS_CL_STOPSTATE_MASK, FX1_CSI2_PHY_STATUS_CL_STOPSTATE_MASK,
+                   sc_time(100, SC_NS), 100));
+        CHECK(rd(FX1_CSI2_IRQ_STATUS) & ss);
+        wr(FX1_CSI2_IRQ_STATUS, ss);
+        wait(2, SC_US);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS) & ss, 0u);  // one edge, one event
+        // Outside ULPS: cl_ulps (D74) and cl_ulps_line both 0.
+        CHECK_EQ(rd(FX1_CSI2_PHY_STATUS) & (FX1_CSI2_PHY_STATUS_CL_ULPS_MASK | FX1_CSI2_PHY_STATUS_CL_ULPS_LINE_MASK), 0u);
+    }
+
+    // V5.3 + Q4 (D74): clock-lane ULPS through the detailed PHY pads (BFM LP-10
+    // -> LP-00, Mark-1 LP-10, LP-11). PHY_STATUS sampled in each phase, with
+    // the raw clock-lane UlpsActiveNot the wrapper observes. CSR14 RD!G54:
+    // cl_ulps from ULPS entry until Mark-1 is seen; RD!G56: cl_ulps_line from
+    // ULPS entry until Stop State after the full wake-up. Two moments, two bits.
+    void ulps_clock() {
+        auto ps = [this] { return rd(FX1_CSI2_PHY_STATUS); };
+        auto net = [this] { return phy.clk_ulps_active_not().to_char(); };
+        // PHY not enabled yet (shutdown): the core drives UlpsActiveNot 0 with
+        // no lane in ULPS; cl_ulps keeps its reset value 0 (RD!G54) until the
+        // PHY start-up is done (D74).
+        resetn.write(true);
+        wait(1, SC_US);
+        const uint32_t off = ps();
+        std::printf("  PHY off   PHY_STATUS 0x%02x UlpsActiveNot %c\n", off, net());
+        CHECK_EQ(off & (FX1_CSI2_PHY_STATUS_CL_ULPS_MASK | FX1_CSI2_PHY_STATUS_CL_ULPS_LINE_MASK |
+                        FX1_CSI2_PHY_STATUS_INIT_DONE_MASK), 0u);
+        bring_up(4, 0, false);  // clock lane in LP-11, no byte clock
+        const uint32_t ss = 1u << IRQ_STOP_STATE;
+        const uint32_t idle = ps();
+        std::printf("  idle      PHY_STATUS 0x%02x UlpsActiveNot %c\n", idle, net());
+        CHECK(phy.clk_ulps_active_not() == sc_dt::SC_LOGIC_1);  // driven, not X / Z, after start-up
+        wr(FX1_CSI2_IRQ_STATUS, 0x00FFFFFF);
+        tx.clock_ulps_enter();
+        wait(2, SC_US);
+        const uint32_t in_ulps = ps();
+        std::printf("  ULPS      PHY_STATUS 0x%02x UlpsActiveNot %c\n", in_ulps, net());
+        tx.clock_ulps_mark1();
+        wait(2, SC_US);
+        const uint32_t mark1_early = ps();
+        std::printf("  Mark-1 2us PHY_STATUS 0x%02x UlpsActiveNot %c\n", mark1_early, net());
+        wait(1100, SC_US);
+        const uint32_t mark1_late = ps();
+        std::printf("  Mark-1 1.1ms PHY_STATUS 0x%02x UlpsActiveNot %c\n", mark1_late, net());
+        const uint32_t irq_before_exit = rd(FX1_CSI2_IRQ_STATUS);
+        tx.clock_ulps_exit();
+        wait(2, SC_US);
+        const uint32_t after = ps();
+        std::printf("  LP-11     PHY_STATUS 0x%02x UlpsActiveNot %c IRQ 0x%06x\n", after, net(), rd(FX1_CSI2_IRQ_STATUS));
+        const uint32_t stop = FX1_CSI2_PHY_STATUS_CL_STOPSTATE_MASK, line = FX1_CSI2_PHY_STATUS_CL_ULPS_LINE_MASK,
+                       init = FX1_CSI2_PHY_STATUS_INIT_DONE_MASK, ulps = FX1_CSI2_PHY_STATUS_CL_ULPS_MASK;
+        CHECK_EQ(idle & (stop | line | ulps), stop);              // outside ULPS
+        CHECK_EQ(in_ulps & (stop | line | ulps), line | ulps);    // entry: both set
+        CHECK_EQ(mark1_early & (stop | line | ulps), line);       // Mark-1 seen: cl_ulps clear, cl_ulps_line kept
+        CHECK_EQ(mark1_late & (stop | line | ulps), line);
+        CHECK_EQ(after & (stop | line | ulps), stop);             // Stop State after wake-up: both clear
+        CHECK(after & init);
+        // RD!G119: IRQ 11 once, at the exit from ULPS (clock lane back in Stop
+        // State); leaving Stop State on entry and Mark-1 raise nothing.
+        CHECK_EQ(irq_before_exit & ss, 0u);
+        CHECK_EQ(rd(FX1_CSI2_IRQ_STATUS), ss);
     }
 
     void run() {
@@ -918,6 +1062,9 @@ struct Tb : sc_core::sc_module {
             {"soft_reset_aligned", [this] { soft_reset_mid_burst(); }},
             {"soft_reset_latency", [this] { soft_reset_mid_burst(); }},
             {"soft_reset_noclk", [this] { soft_reset_noclk(); }},
+            {"stop_state_irq", [this] { stop_state_irq(); }},
+            {"soft_reset_noclk_applied", [this] { soft_reset_noclk_applied(); }},
+            {"ulps_clock", [this] { ulps_clock(); }},
             {"frame_raw10_4lane", [this] { frame(4, true); }},
             {"frame_raw12_2lane", [this] { frame(2, false); }},
             {"frame_raw10_1lane", [this] { frame(1, true); }},

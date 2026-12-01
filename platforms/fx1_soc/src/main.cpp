@@ -93,7 +93,8 @@ void usage()
                  "              [--uart0-rx-byte-us N]\n"
                  "              [--ddr-boot preinit|firmware] [--ddr3-ecc on|off] [--ddr3-fault T_US:KIND[:ARG] ...]\n"
                  "              [--camera [--camera-raw FILE] [--camera-fault FRAME:crc[:LINE]|FRAME:no-fe ...]\n"
-                 "                        [--camera-frame-id-preset N] [--csi-dma-fault write-error:N]]\n"
+                 "                        [--camera-frame-id-preset N] [--csi-dma-fault write-error:N]\n"
+                 "                        [--camera-clock continuous|noncontinuous]]\n"
                  "              [--eth-peer loopback|partner|none]\n"
                  "              [--eth-unguarded-dma] [--npu-unguarded-dma] [--eth-wb-delay-us N] [--dump-isp-demosaic DIR]\n"
                  "              [--isp-stream-spool DIR [--isp-stream-max-mib N] [--isp-stream-hold-us N]\n"
@@ -140,6 +141,9 @@ void usage()
                  "  --camera-frame-id-preset  VP-only test hook (with --camera): the CSI-2 RX FRAME_ID\n"
                  "                counter (14 bits) is set to N (0..16383) after the power-on reset; the\n"
                  "                first capture gets N + 1 (0 is skipped at the wrap)\n"
+                 "  --camera-clock  sensor clock lane (with --camera): noncontinuous (default) returns\n"
+                 "                it to LP-11 between frames, a VP deviation from MAS14 (P16) kept for the\n"
+                 "                host cost; continuous keeps the HS clock running (MAS14)\n"
                  "  --csi-dma-fault  VP-only fault injection (with --camera): write-error:N  the N-th\n"
                  "                CSI-2 RX RAW DMA write (counted from boot) gets a bus error (SLVERR)\n"
                  "  --eth-peer    line side of the Ethernet PHY (MAC CSR 0x1103_0000, PLIC source 6):\n"
@@ -302,6 +306,7 @@ int sc_main(int argc, char* argv[])
     std::vector<dump_request> dumps, loads;
     std::string demosaic_dir;
 
+    bool camera_clock_given = false;  // --camera-clock needs --camera
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto value = [&]() -> std::string {
@@ -433,6 +438,16 @@ int sc_main(int argc, char* argv[])
             f.line = static_cast<unsigned>(line);
             options.camera_faults.push_back(f);
         }
+        else if (arg == "--camera-clock") {
+            const std::string v = value();
+            if (v == "continuous") options.camera_continuous_clock = true;
+            else if (v == "noncontinuous") options.camera_continuous_clock = false;
+            else {
+                usage();
+                return 4;
+            }
+            camera_clock_given = true;
+        }
         else if (arg == "--camera-frame-id-preset") {
             unsigned long n = 0;
             if (!parse_uint(value(), 16383ul, n)) {
@@ -548,7 +563,7 @@ int sc_main(int argc, char* argv[])
     }
     if (options.firmware.empty() ||
         ((!options.camera_raw.empty() || !options.camera_faults.empty() || options.camera_frame_id_preset >= 0 ||
-          options.csi_dma_fault_nth) &&
+          options.csi_dma_fault_nth || camera_clock_given) &&
          !options.camera) ||
         (!options.traffic_windows.empty() && options.traffic_report.empty()) ||
         std::any_of(options.traffic_windows.begin(), options.traffic_windows.end(),

@@ -97,8 +97,8 @@ PxBeat TestPatternGenerator::px() const {
     PxBeat o;
     o.count = 4;
     o.raw10 = raw10_;
-    o.vc = 0;
-    o.sof = x_ == 0 && y_ == 0;
+    o.vc = vc_toggle_ ? 1 : 0;  // px_vc_tag = {1'b0, vc_toggle} (B0592)
+    o.sof = x_ == 0 && y_ == 0;  // once per VC in dual-VC mode (B0621)
     o.sol = x_ == 0;
     o.eol = x_ == w_ - 4;
     const unsigned b = (y_ & 1u) ^ (cfa_ >> 1 & 1u);  // odd row (Bayer Site Select)
@@ -134,9 +134,11 @@ TestPatternGenerator::Events TestPatternGenerator::clock(const TpgConfig& cfg, b
         horizontal_ = cfg.horizontal;
         raw10_ = cfg.raw10;
         cfa_ = cfg.cfa & 3;
+        dual_ = cfg.dual_vc;
         const uint32_t base = horizontal_ ? (h_ >> 3) : (w_ >> 3);
         for (unsigned k = 0; k < 7; ++k) thr_[k] = (k + 1) * base;
         x_ = y_ = 0;
+        vc_toggle_ = false;
         eof_pend_ = false;
         st_ = State::Running;
         return ev;
@@ -148,16 +150,24 @@ TestPatternGenerator::Events TestPatternGenerator::clock(const TpgConfig& cfg, b
     const bool accept = px_valid() && px_ready;
     bool line_done = false, frame_done = false;
     if (accept) {
+        // Dual-VC (B0572): VC0 row N, VC1 row N, VC0 row N+1, ...; y advances
+        // once the row pair is done; tpg_fs / tpg_fe per VC, tpg_eof with the
+        // VC1 line of the last row.
+        ev.fvc = vc_toggle_ ? 1 : 0;
         ev.fs = x_ == 0 && y_ == 0;
         if (x_ == w_ - 4) {
             line_done = true;
             x_ = 0;
-            if (y_ == h_ - 1) {
-                frame_done = true;
-                ev.fe = true;
-                y_ = 0;
-            } else {
-                ++y_;
+            const bool row_done = !dual_ || vc_toggle_;
+            if (y_ == h_ - 1) ev.fe = true;
+            vc_toggle_ = dual_ ? !vc_toggle_ : false;
+            if (row_done) {
+                if (y_ == h_ - 1) {
+                    frame_done = true;
+                    y_ = 0;
+                } else {
+                    ++y_;
+                }
             }
         } else {
             x_ = static_cast<uint16_t>(x_ + 4);

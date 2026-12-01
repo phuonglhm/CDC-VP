@@ -18,6 +18,8 @@ void DphyTxBfm::drive(vl::sres& p, vl::sres& n, Sym s) {
     case Sym::LP01: p.write_s(sc_dt::SC_LOGIC_0, vl::ST_PULL); n.write_s(sc_dt::SC_LOGIC_1, vl::ST_PULL); break;
     case Sym::HS0: p.write_s(sc_dt::SC_LOGIC_0, vl::ST_STRONG); n.write_s(sc_dt::SC_LOGIC_1, vl::ST_STRONG); break;
     case Sym::HS1: p.write_s(sc_dt::SC_LOGIC_1, vl::ST_STRONG); n.write_s(sc_dt::SC_LOGIC_0, vl::ST_STRONG); break;
+    case Sym::LP10: p.write_s(sc_dt::SC_LOGIC_1, vl::ST_PULL); n.write_s(sc_dt::SC_LOGIC_0, vl::ST_PULL); break;
+    case Sym::LP00: p.write_s(sc_dt::SC_LOGIC_0, vl::ST_PULL); n.write_s(sc_dt::SC_LOGIC_0, vl::ST_PULL); break;
     }
 }
 
@@ -42,10 +44,38 @@ void DphyTxBfm::clock_stop() {
     sc_core::wait(clk_ack_ev_);
 }
 
+void DphyTxBfm::lp_command(Lp c) {
+    if (clk_req_ || clk_running_) {
+        SC_REPORT_ERROR("fx1/csi2/bfm", "clock-lane ULPS command while the HS clock runs");
+        return;
+    }
+    lp_cmd_ = c;
+    clk_req_ev_.notify(sc_core::SC_ZERO_TIME);
+    sc_core::wait(clk_ack_ev_);
+}
+void DphyTxBfm::clock_ulps_enter() { lp_command(Lp::UlpsEnter); }
+void DphyTxBfm::clock_ulps_mark1() { lp_command(Lp::Mark1); }
+void DphyTxBfm::clock_ulps_exit() { lp_command(Lp::UlpsExit); }
+
 void DphyTxBfm::clock_thread() {
     drive(clkp_, clkn_, Sym::LP11);
     for (;;) {
-        while (!clk_req_) wait(clk_req_ev_);
+        while (!clk_req_ && lp_cmd_ == Lp::None) wait(clk_req_ev_);
+        if (lp_cmd_ != Lp::None) {  // the clock-lane pads have this thread as their only writer
+            switch (lp_cmd_) {
+            case Lp::UlpsEnter:
+                drive(clkp_, clkn_, Sym::LP10);
+                wait(t_.t_lpx);
+                drive(clkp_, clkn_, Sym::LP00);
+                break;
+            case Lp::Mark1: drive(clkp_, clkn_, Sym::LP10); break;
+            case Lp::UlpsExit: drive(clkp_, clkn_, Sym::LP11); break;
+            case Lp::None: break;
+            }
+            lp_cmd_ = Lp::None;
+            clk_ack_ev_.notify(sc_core::SC_ZERO_TIME);
+            continue;
+        }
         drive(clkp_, clkn_, Sym::LP01);
         wait(t_.t_lpx);
         drive(clkp_, clkn_, Sym::HS0);

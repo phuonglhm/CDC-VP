@@ -49,8 +49,14 @@ static void program_dma(uint32_t base0, uint32_t base1)
 {
     g_cam.base[0] = base0;
     g_cam.base[1] = base1;
-    fx1_csi2_dma_cfg c = {{base0, base1}, CAM_SIDE_SIZE, (uint16_t)g_cam.bpl, 0u, 255u, 0u, 0u, 0u,
-                          (uint8_t)g_cam.raw16, 1u};
+    fx1_csi2_dma_cfg c = {.base = {base0, base1},
+                          .size = CAM_SIDE_SIZE,
+                          .meta_area_size = FX1_CSI2_META_AREA_MIN,
+                          .bytes_per_line = (uint16_t)g_cam.bpl,
+                          .line_padding = 0u,
+                          .max_burst_len = 255u,
+                          .raw16 = (uint8_t)g_cam.raw16,
+                          .release_on_error = 1u};
     fx1_check(fx1_csi2_dma_config(&g_cam.dev, &c) == FX1_CSI2_OK, 0x0D1, "camera: DMA configured");
     fx1_check(fx1_csi2_dma_start(&g_cam.dev) == FX1_CSI2_OK, 0x0D2, "camera: DMA started");
 }

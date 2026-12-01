@@ -51,6 +51,13 @@ public:
     void clock_start();
     // Clock lane HS-0 trail -> LP-11. Returns once LP-11 is driven.
     void clock_stop();
+    // Clock-lane ULPS (D-PHY v1.2 §6.6.3, V5.3), from LP-11 with the clock
+    // stopped: enter = LP-10 for t_lpx then LP-00 (ULPS); mark1 = LP-10 (the
+    // wake-up period, T_WAKEUP >= 1 ms on a real link, as long as the caller
+    // waits); exit = LP-11. Each returns once its state is driven.
+    void clock_ulps_enter();
+    void clock_ulps_mark1();
+    void clock_ulps_exit();
     // One HS burst on data lanes 0..lanes.size()-1 (an empty byte vector keeps
     // that lane in LP-11). Returns when every lane is back in LP-11.
     void send_burst(const std::vector<LaneBurst>& lanes);
@@ -61,7 +68,9 @@ public:
     bool clock_running() const { return clk_running_; }
 
 private:
-    enum class Sym : uint8_t { LP11, LP01, HS0, HS1 };
+    enum class Sym : uint8_t { LP11, LP01, HS0, HS1, LP10, LP00 };
+    enum class Lp : uint8_t { None, UlpsEnter, Mark1, UlpsExit };
+    void lp_command(Lp c);
     void clock_thread();
     void data_thread();
     void drive(vl::sres& p, vl::sres& n, Sym s);
@@ -74,6 +83,7 @@ private:
     DphyTxTiming t_;
 
     bool clk_req_ = false, clk_running_ = false;
+    Lp lp_cmd_ = Lp::None;
     sc_core::sc_event clk_req_ev_, clk_ack_ev_;
     std::vector<LaneBurst> burst_;
     bool burst_busy_ = false;

@@ -8,6 +8,10 @@
 //                 frame: that frame completes, none follows
 //     raw12_2lane same in RAW12 on 2 lanes
 //     stream_noncontinuous  as stream, clock lane in LP-11 between frames (P16)
+//                 (stream, raw12_2lane and stream_noncontinuous also run MAS
+//                 step 13 after stream-on: fx1_csi2_wait_stream_ready, M99-050)
+//     ready_no_stream  step 13 with the sensor in standby: no HS clock,
+//                 ETIMEDOUT after exactly the budget; then stream on: OK
 //     controls    NACK of an absent address, read-only and unknown registers,
 //                 software_reset, a mode the sensor cannot send
 //     raw_file    frames taken from a RAW file instead of the built-in pattern
@@ -207,6 +211,7 @@ struct Tb : sc_core::sc_module {
         c.base[0] = 0x80000000u;
         c.base[1] = 0x80100000u;
         c.size = 0x10000;
+        c.meta_area_size = FX1_CSI2_META_AREA_MIN;  // IP 1.2.0 layout: 2 x (R + M) per buffer
         c.bytes_per_line = static_cast<uint16_t>(2 * w);
         c.max_burst_len = 255;
         c.raw16 = 1;
@@ -263,6 +268,17 @@ struct Tb : sc_core::sc_module {
         // Stream on: three frames, each verified and released from the interrupt.
         const sc_time t0 = sc_core::sc_time_stamp();
         CHECK(reg_write(0x0100, {1}));
+        // MAS step 13 (B1592, M99-050): the HS clock, then active_lanes_applied
+        // = active_lanes. Budget: two frame periods (160 us) + 100 us start-up,
+        // from the frame timing, not a fixed value.
+        const sc_time tr = sc_core::sc_time_stamp();
+        CHECK(fx1_csi2_wait_stream_ready(&dev, 2 * 160 + 100) == FX1_CSI2_OK);
+        std::printf("  stream ready %.1f us after stream-on (%s clock lane)\n",
+                    (sc_core::sc_time_stamp() - tr).to_seconds() * 1e6,
+                    which == "stream_noncontinuous" ? "non-continuous" : "continuous");
+        CHECK_EQ((rd(kCsi + FX1_CSI2_PROTOCOL_CONFIG) & FX1_CSI2_PROTOCOL_CONFIG_ACTIVE_LANES_APPLIED_MASK) >>
+                     FX1_CSI2_PROTOCOL_CONFIG_ACTIVE_LANES_APPLIED_SHIFT,
+                 lanes == 1 ? 0u : lanes == 2 ? 1u : 3u);
         for (unsigned f = 1; f <= 3; ++f)
             CHECK(take_frame(w, h, bits, [&](unsigned x, unsigned y) { return CcsSensor::pattern(f, x, y, bits); }));
         if (which != "stream_noncontinuous") {
@@ -307,6 +323,31 @@ struct Tb : sc_core::sc_module {
         CHECK_EQ(read8(0x0005), sensor.frames_sent() & 0xFFu);
         CHECK(fx1_csi2_dma_stop(&dev, 100) == FX1_CSI2_OK);
         CHECK_EQ(ctl.ppi_x_samples(), 0u);
+    }
+
+    // M99-050 negative: step 13 with the sensor in standby (no HS clock): the
+    // call ends with ETIMEDOUT after exactly its budget; with the sensor
+    // streaming it then succeeds.
+    void ready_no_stream() {
+        const unsigned w = 64, h = 4;
+        csi_up(4, w);
+        CHECK(reg16(0x0112, 0x0A0A));
+        CHECK(reg16(0x034C, w));
+        CHECK(reg16(0x034E, h));
+        CHECK(reg16(0x0342, 4000));
+        CHECK(reg16(0x0340, h + 4));
+        CHECK(!sensor.streaming());
+        const sc_time t0 = sc_core::sc_time_stamp();
+        CHECK(fx1_csi2_wait_stream_ready(&dev, 300) == FX1_CSI2_ETIMEDOUT);
+        const double waited = (sc_core::sc_time_stamp() - t0).to_seconds() * 1e6;
+        std::printf("  standby: ETIMEDOUT after %.1f us (budget 300)\n", waited);
+        CHECK(waited >= 300.0 && waited < 330.0);  // the budget, plus the register reads
+        CHECK(reg_write(0x0100, {1}));
+        CHECK(fx1_csi2_wait_stream_ready(&dev, 2 * 160 + 100) == FX1_CSI2_OK);
+        CHECK(take_frame(w, h, 10, [&](unsigned x, unsigned y) { return CcsSensor::pattern(1, x, y, 10); }));
+        CHECK(reg_write(0x0100, {0}));
+        for (unsigned t = 0; t < 4000 && sensor.streaming(); ++t) wait(100, SC_NS);
+        CHECK(!sensor.streaming());
     }
 
     void controls() {
@@ -602,6 +643,7 @@ struct Tb : sc_core::sc_module {
             {"raw12_2lane", [this] { stream(2, 12); }},
             {"stream_noncontinuous", [this] { stream(4, 10); }},
             {"controls", [this] { controls(); }},
+            {"ready_no_stream", [this] { ready_no_stream(); }},
             {"raw_file", [this] { raw_file(); }},
             {"faults", [this] { faults(); }},
         };

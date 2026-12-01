@@ -39,8 +39,8 @@ int fx1_csi2_probe(fx1_csi2_dev *dev, const fx1_csi2_hal *hal) {
     dev->lanes = 0;
     if (!dev->poll_us) dev->poll_us = 10;
     dev->version = rd(dev, FX1_CSI2_IP_VERSION);
-    /* D01: same major and minor revision. */
-    if ((dev->version >> 8) != (FX1_CSI2_SUPPORTED_VERSION >> 8)) return FX1_CSI2_ENODEV;
+    /* D43: exactly the supported revision (MAS14 B1580). */
+    if (dev->version != FX1_CSI2_SUPPORTED_VERSION) return FX1_CSI2_ENODEV;
     enc = FIELD(rd(dev, FX1_CSI2_PROTOCOL_CONFIG), PROTOCOL_CONFIG, MAX_LANES);
     dev->max_lanes = enc == 0 ? 1u : enc == 1 ? 2u : enc == 3 ? 4u : 0u;
     if (!dev->max_lanes) return FX1_CSI2_ENODEV;
@@ -48,26 +48,54 @@ int fx1_csi2_probe(fx1_csi2_dev *dev, const fx1_csi2_hal *hal) {
     return FX1_CSI2_OK;
 }
 
+/* soft_reset is a level (MAS14 Table 6-3): held long enough to cross into
+ * sys_clk and rxbyteclkhs through their two-flop synchronisers. */
+#define SOFT_RESET_HOLD_US 1u
+/* RST_TAIL (256 sys_clk cycles, about 1 us): events in flight during the
+ * reset are blocked until it has elapsed; the lane_align_abort of a burst cut
+ * by the reset normally arrives after it (B1610). */
+#define RST_TAIL_US 2u
+
+/* A fixed delay taken from the call's budget (the delays of one call never add
+ * up to more than its timeout, review M2 F3). */
+static void spend(fx1_csi2_dev *d, uint32_t us, uint32_t *budget_us) {
+    if (us > *budget_us) us = *budget_us;
+    if (!us) return;
+    d->hal.delay_us(d->hal.ctx, us);
+    *budget_us -= us;
+}
+
 int fx1_csi2_soft_reset(fx1_csi2_dev *dev, uint32_t timeout_us) {
     uint32_t cfg, budget = timeout_us;
+    int clk, rc;
     if (!valid(dev)) return FX1_CSI2_ESTATE;
+    /* Without a byte clock soft_reset does not reach Lane Management (CSR14
+     * RD!G8, B0246, D53): sampled before the reset, reported after it. */
+    clk = (rd(dev, FX1_CSI2_PHY_STATUS) & FX1_CSI2_PHY_STATUS_CL_RXCLKACTIVEHS_MASK) != 0;
     cfg = rd(dev, FX1_CSI2_CORE_CONFIG);
-    /* soft_reset is a level: assert then release; the drain may outlast the
-     * pulse, reset_in_progress covers it (M13, M17). */
-    int rc;
     wr(dev, FX1_CSI2_CORE_CONFIG, cfg | FX1_CSI2_CORE_CONFIG_SOFT_RESET_MASK);
+    spend(dev, SOFT_RESET_HOLD_US, &budget);
     wr(dev, FX1_CSI2_CORE_CONFIG, cfg & ~FX1_CSI2_CORE_CONFIG_SOFT_RESET_MASK);
-    rc = wait_reset_done(dev, &budget);
+    rc = wait_reset_done(dev, &budget); /* seq_busy || soft_reset (B1497) */
     if (rc) return rc;
-    /* Without a byte clock Lane Management cannot have applied it (C20). */
-    if (!(rd(dev, FX1_CSI2_PHY_STATUS) & FX1_CSI2_PHY_STATUS_CL_RXCLKACTIVEHS_MASK)) return FX1_CSI2_ENOCLK;
-    return FX1_CSI2_OK;
+    /* A buffer being written returns to HW_OWNED once its writes in flight have
+     * returned (B1637): DMA_STATUS.dma_busy, no longer part of reset_in_progress
+     * (V5.1, gap G15). A capture that never ends is left to dma_abort (B1641). */
+    rc = wait_for(dev, FX1_CSI2_DMA_STATUS, FX1_CSI2_DMA_STATUS_DMA_BUSY_MASK, 0, &budget);
+    if (rc) return rc;
+    /* Flags of events raised by the reset itself (B1610). */
+    spend(dev, RST_TAIL_US, &budget);
+    wr(dev, FX1_CSI2_IRQ_STATUS, 0x00FFFFFFu);
+    return clk ? FX1_CSI2_OK : FX1_CSI2_ENOCLK;
 }
 
 int fx1_csi2_full_reset(fx1_csi2_dev *dev, uint32_t timeout_us) {
     uint32_t budget = timeout_us;
     int rc;
     if (!valid(dev)) return FX1_CSI2_ESTATE;
+    /* AXI4 writes in flight are abandoned: issued only while dma_busy = 0
+     * (CSR14 RD!G9, MAS14 B1644); otherwise drain or dma_abort first. */
+    if (rd(dev, FX1_CSI2_DMA_STATUS) & FX1_CSI2_DMA_STATUS_DMA_BUSY_MASK) return FX1_CSI2_ESTATE;
     wr(dev, FX1_CSI2_CORE_CONFIG, rd(dev, FX1_CSI2_CORE_CONFIG) | FX1_CSI2_CORE_CONFIG_FULL_RESET_MASK);
     rc = wait_reset_done(dev, &budget);
     dev->lanes = 0; /* registers are back at reset: PHY disabled */
@@ -108,6 +136,27 @@ int fx1_csi2_phy_start(fx1_csi2_dev *dev, unsigned lanes, uint32_t timeout_us) {
     if (!rc) rc = wait_for(dev, FX1_CSI2_LANE_STATUS, stop, stop, &budget);
     if (!rc) dev->lanes = lanes;
     return rc;
+}
+
+int fx1_csi2_wait_stream_ready(fx1_csi2_dev *dev, uint32_t timeout_us) {
+    uint32_t enc, budget = timeout_us;
+    if (!valid(dev) || !dev->lanes) return FX1_CSI2_ESTATE;
+    enc = dev->lanes == 1 ? 0u : dev->lanes == 2 ? 1u : 3u;
+    /* B1592: the HS clock first, polled every 1 us (short bursts of a
+     * non-continuous clock lane). */
+    for (;;) {
+        if (rd(dev, FX1_CSI2_PHY_STATUS) & FX1_CSI2_PHY_STATUS_CL_RXCLKACTIVEHS_MASK) break;
+        if (!budget) return FX1_CSI2_ETIMEDOUT;
+        dev->hal.delay_us(dev->hal.ctx, 1u);
+        --budget;
+    }
+    /* Then the lane count in use (B0384), with the rest of the budget. */
+    for (;;) {
+        if (FIELD(rd(dev, FX1_CSI2_PROTOCOL_CONFIG), PROTOCOL_CONFIG, ACTIVE_LANES_APPLIED) == enc) return FX1_CSI2_OK;
+        if (!budget) return FX1_CSI2_ELANES;
+        dev->hal.delay_us(dev->hal.ctx, 1u);
+        --budget;
+    }
 }
 
 int fx1_csi2_phy_stop(fx1_csi2_dev *dev) {
@@ -193,25 +242,69 @@ static int dma_idle(fx1_csi2_dev *d) {
            !(rd(d, FX1_CSI2_DMA_STATUS) & FX1_CSI2_DMA_STATUS_DMA_BUSY_MASK);
 }
 
+uint32_t fx1_csi2_meta_area_size(uint32_t emb_bytes) {
+    const uint64_t m = (uint64_t)FX1_CSI2_META_AREA_MIN + emb_bytes;
+    const uint64_t r = (m + 63u) & ~(uint64_t)63u;
+    return r > 0xFFFFFFC0ull ? 0u : (uint32_t)r;
+}
+
+uint64_t fx1_csi2_buffer_span(uint32_t size, uint32_t meta_area_size) {
+    return 2ull * ((uint64_t)size + meta_area_size);
+}
+
+uint32_t fx1_csi2_meta_offset(uint32_t size, uint32_t meta_area_size, unsigned vc) {
+    return 2u * (size & ~7u) + (vc & 1u) * (meta_area_size & ~7u);
+}
+
+int fx1_csi2_meta_read(const volatile void *rec, fx1_csi2_meta *out) {
+    const volatile uint32_t *w = (const volatile uint32_t *)rec;
+    uint32_t v[FX1_CSI2_META_RECORD_WORDS];
+    unsigned i;
+    if (!rec || !out) return FX1_CSI2_EINVAL;
+    for (i = 0; i < FX1_CSI2_META_RECORD_WORDS; ++i) v[i] = w[i];
+    if ((v[0] & 0xFFu) != FX1_CSI2_META_VERSION) return FX1_CSI2_ENODATA;
+    out->version = (uint8_t)(v[0] & 0xFFu);
+    out->vc = (uint8_t)((v[0] >> 8) & 3u);
+    out->err_summary = (uint8_t)((v[0] >> 16) & 0x1Fu);
+    out->frame_id = (uint16_t)(v[1] & 0x3FFFu);
+    out->timestamp_ns = (uint64_t)v[2] | ((uint64_t)v[3] << 32);
+    out->record_id = v[4];
+    out->byte_count = (uint16_t)(v[5] & 0xFFFFu);
+    out->line_count = (uint16_t)(v[5] >> 16);
+    out->emb_word_count = (uint16_t)(v[6] & 0xFFFFu);
+    out->emb_line_count = (uint8_t)((v[6] >> 16) & 0xFFu);
+    out->data_type = (uint8_t)((v[6] >> 24) & 0x3Fu);
+    out->extract[0] = v[7];
+    out->extract[1] = v[8];
+    return FX1_CSI2_OK;
+}
+
 int fx1_csi2_dma_config(fx1_csi2_dev *dev, const fx1_csi2_dma_cfg *c) {
     uint32_t stride, i, ctl;
+    uint64_t span, lo, hi;
     if (!valid(dev)) return FX1_CSI2_ESTATE;
     if (!c) return FX1_CSI2_EINVAL;
     stride = (uint32_t)c->bytes_per_line + c->line_padding;
     if (c->bytes_per_line == 0 || (stride & 7u) || c->size < c->bytes_per_line) return FX1_CSI2_EINVAL;
+    if ((c->size & 7u) || (c->meta_area_size & 7u) || c->meta_area_size < FX1_CSI2_META_AREA_MIN) return FX1_CSI2_EINVAL;
+    span = fx1_csi2_buffer_span(c->size, c->meta_area_size);
     for (i = 0; i < 2; ++i)
-        if ((c->base[i] & 7u) || (uint64_t)c->base[i] + c->size > 0x100000000ull) return FX1_CSI2_EINVAL;
+        if ((c->base[i] & 7u) || (uint64_t)c->base[i] + span > 0x100000000ull) return FX1_CSI2_EINVAL;
+    lo = c->base[0] < c->base[1] ? c->base[0] : c->base[1];
+    hi = c->base[0] < c->base[1] ? c->base[1] : c->base[0];
+    if (hi - lo < span) return FX1_CSI2_EINVAL; /* the two buffers overlap */
     if (!dma_idle(dev)) return FX1_CSI2_ESTATE;
     wr(dev, FX1_CSI2_DMA_BUFFER0_ADDR, c->base[0]);
     wr(dev, FX1_CSI2_DMA_BUFFER1_ADDR, c->base[1]);
     wr(dev, FX1_CSI2_DMA_BUFFER_SIZE, c->size);
+    wr(dev, FX1_CSI2_META_AREA_SIZE, c->meta_area_size);
     wr(dev, FX1_CSI2_LINE_PITCH, ((uint32_t)c->bytes_per_line << FX1_CSI2_LINE_PITCH_BYTES_PER_LINE_SHIFT) |
                                      ((uint32_t)c->line_padding << FX1_CSI2_LINE_PITCH_LINE_PADDING_SHIFT));
     wr(dev, FX1_CSI2_DMA_ATTR,
        (((uint32_t)c->qos << FX1_CSI2_DMA_ATTR_AWQOS_SHIFT) & FX1_CSI2_DMA_ATTR_AWQOS_MASK) |
            (((uint32_t)c->max_burst_len << FX1_CSI2_DMA_ATTR_MAX_BURST_LEN_SHIFT) & FX1_CSI2_DMA_ATTR_MAX_BURST_LEN_MASK) |
-           (((uint32_t)c->prot << FX1_CSI2_DMA_ATTR_AWPROT_SHIFT) & FX1_CSI2_DMA_ATTR_AWPROT_MASK) |
-           (((uint32_t)c->max_outstanding << FX1_CSI2_DMA_ATTR_MAX_OUTSTANDING_SHIFT) & FX1_CSI2_DMA_ATTR_MAX_OUTSTANDING_MASK));
+           (((uint32_t)c->prot << FX1_CSI2_DMA_ATTR_AWPROT_SHIFT) & FX1_CSI2_DMA_ATTR_AWPROT_MASK));
+    /* max_outstanding is the RO build parameter MAX_OUTSTANDING (RD!G204): not written. */
     ctl = (c->raw16 ? FX1_CSI2_DMA_CONTROL_DMA_FORMAT_MASK : 0u) |
           (c->release_on_error ? FX1_CSI2_DMA_CONTROL_ERR_FRAME_POLICY_MASK : 0u);
     wr(dev, FX1_CSI2_DMA_CONTROL, ctl); /* enable = start = abort = 0 */
@@ -292,12 +385,22 @@ int fx1_csi2_get_dma_fault(fx1_csi2_dev *dev, fx1_csi2_dma_fault *f) {
     return FX1_CSI2_OK;
 }
 
+int fx1_csi2_stream_follow_dma_drop(fx1_csi2_dev *dev, int follow) {
+    uint32_t v;
+    if (!valid(dev)) return FX1_CSI2_ESTATE;
+    v = rd(dev, FX1_CSI2_STREAM_CONFIG) & ~FX1_CSI2_STREAM_CONFIG_STREAM_FOLLOW_DMA_DROP_MASK;
+    wr(dev, FX1_CSI2_STREAM_CONFIG, v | (follow ? FX1_CSI2_STREAM_CONFIG_STREAM_FOLLOW_DMA_DROP_MASK : 0u));
+    return FX1_CSI2_OK;
+}
+
 int fx1_csi2_stream_config(fx1_csi2_dev *dev, int enable, int raw16) {
     uint32_t cur, want;
     if (!valid(dev)) return FX1_CSI2_ESTATE;
     cur = rd(dev, FX1_CSI2_STREAM_CONFIG);
-    /* workbook: stream_format 0 = RAW16, 1 = packed (C27) */
-    want = (enable ? FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK : 0u) | (raw16 ? 0u : FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK);
+    /* CSR14 RD!G34: stream_format 0 = packed RAW10/RAW12, 1 = RAW16. Bit 2
+     * (stream_follow_dma_drop) is kept as it is. */
+    want = (enable ? FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK : 0u) | (raw16 ? FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK : 0u) |
+           (cur & FX1_CSI2_STREAM_CONFIG_STREAM_FOLLOW_DMA_DROP_MASK);
     if ((cur ^ want) & FX1_CSI2_STREAM_CONFIG_STREAM_FORMAT_MASK) {
         if (cur & FX1_CSI2_STREAM_CONFIG_AXIS_ENABLE_MASK) return FX1_CSI2_ESTATE; /* nothing written */
         /* Disabled: the format is written first with the path still disabled,
